@@ -1,0 +1,73 @@
+! Title: BrowserRust Default Filters
+! Description: Bundled EasyList & EasyPrivacy-style network and cosmetic rules for BrowserRust
+! Version: 1.0.0
+
+! === Ad Networks & Ad Serving ===
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||adservice.google.com^
+||adservice.google.*^
+||pagead2.googlesyndication.com^
+||ads.pubmatic.com^
+||ads.yahoo.com^
+||ads.linkedin.com^
+||adnxs.com^
+||rubiconproject.com^
+||openx.net^
+||criteo.com^
+||criteo.net^
+||taboola.com^
+||outbrain.com^
+||amazon-adsystem.com^
+||media.net^
+||bidswitch.net^
+||casalemedia.com^
+||adsrvr.org^
+||advertising.com^
+||moatads.com^
+||ads.*^$third-party
+||adservice.*^$third-party
+||pagead2.*^$third-party
+
+! === Analytics & Trackers (EasyPrivacy-style) ===
+||google-analytics.com^
+||ssl.google-analytics.com^
+||googletagmanager.com^
+||connect.facebook.net/en_US/fbevents.js
+||pixel.facebook.com^
+||scorecardresearch.com^
+||quantserve.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.io^
+||segment.com^$third-party
+||amplitude.com^$third-party
+||bat.bing.com^
+||analytics.twitter.com^
+||ads-twitter.com^
+||tiktok.com/i18n/pixel/
+||clarity.ms^
+||nr-data.net^
+
+! === Cosmetic Filtering Rules (Generic) ===
+##.ad-banner
+##.ad-container
+##.ad-wrapper
+##.ad-slot
+##.ad-unit
+##.ad-box
+##.ads-box
+##.adsbygoogle
+##.sponsored-content
+##.sponsored-ad
+##[id^="google_ads_"]
+##[id^="div-gpt-ad"]
+##ins.adsbygoogle
+##iframe[src*="doubleclick.net"]
+##iframe[src*="googlesyndication.com"]
+##.taboola-widget
+##.outbrain-widget
+
+! === Cosmetic Filtering Rules (Domain-Specific) ===
+example.com##.promo-ad

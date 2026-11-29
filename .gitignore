@@ -1,0 +1,20 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local SQLite / runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

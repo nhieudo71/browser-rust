@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/adblock-core",
+    "crates/storage",
+    "crates/browser-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+tao = "0.34"
+wry = "0.53"
+adblock = "0.13"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+url = "2.5"

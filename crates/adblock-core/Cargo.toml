@@ -1,0 +1,10 @@
+[package]
+name = "adblock-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+serde = { workspace = true }
+thiserror = { workspace = true }

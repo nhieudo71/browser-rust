@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BrowserRust Chrome</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="chrome-root" class="chrome-root">
+    <!-- Tab Bar (36px) -->
+    <header id="tab-bar" class="tab-bar" role="tablist" aria-label="Browser tabs">
+      <div id="tab-list" class="tab-list"></div>
+      <button
+        id="btn-new-tab"
+        class="icon-btn new-tab-btn"
+        type="button"
+        title="New Tab (Ctrl+T)"
+        aria-label="New Tab"
+      >
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+        </svg>
+      </button>
+    </header>
+
+    <!-- Navigation Toolbar (40px) -->
+    <nav id="nav-toolbar" class="nav-toolbar" aria-label="Navigation toolbar">
+      <div class="nav-group">
+        <button
+          id="btn-back"
+          class="icon-btn"
+          type="button"
+          title="Back"
+          aria-label="Back"
+          disabled
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M10.5 3.5L6 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button
+          id="btn-forward"
+          class="icon-btn"
+          type="button"
+          title="Forward"
+          aria-label="Forward"
+          disabled
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M5.5 3.5L10 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button
+          id="btn-reload"
+          class="icon-btn"
+          type="button"
+          title="Reload (Ctrl+R)"
+          aria-label="Reload"
+        >
+          <svg id="icon-reload" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.5v2.6h-2.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <svg id="icon-stop" class="hidden" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <form id="omnibox-form" class="omnibox-form" autocomplete="off">
+        <input
+          id="omnibox-input"
+          class="omnibox-input"
+          type="text"
+          spellcheck="false"
+          placeholder="Search or enter address (Ctrl+L)"
+          aria-label="Address bar"
+        />
+        <button
+          id="btn-bookmark"
+          class="omnibox-star-btn"
+          type="button"
+          title="Bookmark this page"
+          aria-label="Bookmark this page"
+          aria-pressed="false"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path
+              d="M8 2.2l1.82 3.69 4.07.59-2.94 2.87.69 4.05L8 11.49l-3.64 1.91.69-4.05-2.94-2.87 4.07-.59L8 2.2z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </form>
+
+      <div class="utility-group">
+        <button
+          id="btn-adblock"
+          class="adblock-badge is-on"
+          type="button"
+          title="Adblock ON — Click to toggle for this session"
+          aria-label="Adblock shield"
+          aria-pressed="true"
+        >
+          <svg class="shield-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path
+              d="M8 1.6L2.8 3.7v4.1c0 3.3 2.2 5.9 5.2 6.7 3-.8 5.2-3.4 5.2-6.7V3.7L8 1.6z"
+              fill="currentColor"
+              fill-opacity="0.18"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span id="adblock-count" class="adblock-count">0</span>
+        </button>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <button
+          id="btn-panel-bookmarks"
+          class="icon-btn"
+          type="button"
+          title="Bookmarks"
+          aria-label="Bookmarks"
+          aria-expanded="false"
+          aria-controls="chrome-drawer"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.5L8 10.7l-4.5 2.8V3a.5.5 0 0 1 .5-.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button
+          id="btn-panel-history"
+          class="icon-btn"
+          type="button"
+          title="History"
+          aria-label="History"
+          aria-expanded="false"
+          aria-controls="chrome-drawer"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M8 4v4l2.7 1.6M2.8 8a5.2 5.2 0 1 0 1.3-3.4M2.5 2.8v2.4h2.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button
+          id="btn-panel-settings"
+          class="icon-btn"
+          type="button"
+          title="Settings"
+          aria-label="Settings"
+          aria-expanded="false"
+          aria-controls="chrome-drawer"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Collapsible Drawer Panel (Bookmarks / History / Settings) -->
+    <section
+      id="chrome-drawer"
+      class="chrome-drawer hidden"
+      aria-label="Browser drawer"
+      aria-hidden="true"
+    >
+      <!-- Bookmarks Panel -->
+      <div id="panel-bookmarks" class="drawer-panel hidden" role="region" aria-label="Bookmarks">
+        <div class="drawer-header">
+          <h2 class="drawer-title">Bookmarks</h2>
+          <button class="icon-btn drawer-close-btn" type="button" data-close-drawer title="Close (Esc)" aria-label="Close drawer">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div id="bookmarks-list" class="drawer-list"></div>
+      </div>
+
+      <!-- History Panel -->
+      <div id="panel-history" class="drawer-panel hidden" role="region" aria-label="History">
+        <div class="drawer-header">
+          <h2 class="drawer-title">History</h2>
+          <div class="drawer-header-actions">
+            <input
+              id="history-search"
+              class="drawer-search-input"
+              type="search"
+              placeholder="Filter history..."
+              aria-label="Filter history"
+            />
+            <button id="btn-clear-history" class="btn-secondary btn-danger-text" type="button">
+              Clear All
+            </button>
+            <button class="icon-btn drawer-close-btn" type="button" data-close-drawer title="Close (Esc)" aria-label="Close drawer">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="history-list" class="drawer-list"></div>
+      </div>
+
+      <!-- Settings Panel -->
+      <div id="panel-settings" class="drawer-panel hidden" role="region" aria-label="Settings">
+        <div class="drawer-header">
+          <h2 class="drawer-title">Settings</h2>
+          <button class="icon-btn drawer-close-btn" type="button" data-close-drawer title="Close (Esc)" aria-label="Close drawer">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div class="settings-body">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Global Ad &amp; Tracker Blocking</div>
+              <div id="settings-adblock-stats" class="setting-desc">
+                Blocks network ads &amp; injects cosmetic filters across all tabs.
+              </div>
+            </div>
+            <label class="toggle-switch" aria-label="Global Adblock Toggle">
+              <input id="setting-adblock-global" type="checkbox" checked />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Default Search Engine</div>
+              <div class="setting-desc">Used when omnibox input is not a URL.</div>
+            </div>
+            <select id="setting-search-engine" class="setting-select" aria-label="Default Search Engine">
+              <option value="duckduckgo">DuckDuckGo</option>
+              <option value="google">Google</option>
+              <option value="bing">Bing</option>
+              <option value="brave">Brave Search</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Chrome Theme</div>
+              <div class="setting-desc">Switch between dark, light, or system appearance.</div>
+            </div>
+            <select id="theme-toggle" class="setting-select" aria-label="Chrome Theme">
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+              <option value="system">System</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Error Toast -->
+    <div id="error-toast" class="error-toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

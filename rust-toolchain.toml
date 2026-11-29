@@ -1,0 +1,2 @@
+[toolchain]
+channel = "1.99.1-x86_64-pc-windows-msvc"
