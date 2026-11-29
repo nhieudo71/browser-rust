@@ -28,6 +28,9 @@
         url: "https://duckduckgo.com",
         is_loading: false,
         blocked_count: 0,
+        zoom_factor: 1.0,
+        is_pinned: false,
+        is_muted: false,
       },
     ],
     active_tab_id: 1,
@@ -41,9 +44,22 @@
     global_blocked_count: 0,
     per_tab_blocked_count: 0,
     search_engine: "duckduckgo",
+    is_incognito: false,
+    filters_last_updated: null,
+    filters_rule_count: 0,
+    filters_updating: false,
+    filters_status_message: "",
     bookmarks: [],
     history: [],
-    activeDrawer: null, // null | "bookmarks" | "history" | "settings"
+    downloads: [],
+    extensions: [],
+    activeDrawer: null, // null | "bookmarks" | "history" | "downloads" | "extensions" | "settings"
+    findBar: {
+      open: false,
+      query: "",
+      active_match: 0,
+      total_matches: 0,
+    },
   };
 
   // Standalone preview mock data (used only when window.ipc is absent)
@@ -76,11 +92,25 @@
       visited_at: Math.floor(Date.now() / 1000) - 600,
     },
   ];
+  let previewMockDownloads = [
+    {
+      id: 1,
+      url: "https://example.com/browserrust-setup.exe",
+      filename: "browserrust-setup.exe",
+      save_path: "C:\\Users\\Demo\\Downloads\\browserrust-setup.exe",
+      total_bytes: 5_242_880,
+      received_bytes: 5_242_880,
+      state: "completed",
+      started_at: String(Math.floor(Date.now() / 1000) - 120),
+    },
+  ];
 
   // DOM References
   const el = {
     tabList: document.getElementById("tab-list"),
     btnNewTab: document.getElementById("btn-new-tab"),
+    incognitoBadge: document.getElementById("incognito-badge"),
+    btnNewIncognito: document.getElementById("btn-new-incognito"),
     btnBack: document.getElementById("btn-back"),
     btnForward: document.getElementById("btn-forward"),
     btnReload: document.getElementById("btn-reload"),
@@ -88,29 +118,53 @@
     iconStop: document.getElementById("icon-stop"),
     omniboxForm: document.getElementById("omnibox-form"),
     omniboxInput: document.getElementById("omnibox-input"),
+    btnZoomPill: document.getElementById("btn-zoom-pill"),
     btnBookmark: document.getElementById("btn-bookmark"),
     btnAdblock: document.getElementById("btn-adblock"),
     adblockCount: document.getElementById("adblock-count"),
     btnPanelBookmarks: document.getElementById("btn-panel-bookmarks"),
     btnPanelHistory: document.getElementById("btn-panel-history"),
+    btnPanelDownloads: document.getElementById("btn-panel-downloads"),
+    downloadsBadge: document.getElementById("downloads-badge"),
+    btnPanelExtensions: document.getElementById("btn-panel-extensions"),
     btnPanelSettings: document.getElementById("btn-panel-settings"),
+    findBar: document.getElementById("find-bar"),
+    findInput: document.getElementById("find-input"),
+    findCount: document.getElementById("find-count"),
+    btnFindPrev: document.getElementById("btn-find-prev"),
+    btnFindNext: document.getElementById("btn-find-next"),
+    btnFindClose: document.getElementById("btn-find-close"),
+    tabContextMenu: document.getElementById("tab-context-menu"),
     drawer: document.getElementById("chrome-drawer"),
     panelBookmarks: document.getElementById("panel-bookmarks"),
     panelHistory: document.getElementById("panel-history"),
+    panelDownloads: document.getElementById("panel-downloads"),
+    panelExtensions: document.getElementById("panel-extensions"),
     panelSettings: document.getElementById("panel-settings"),
     bookmarksList: document.getElementById("bookmarks-list"),
     historyList: document.getElementById("history-list"),
+    downloadsList: document.getElementById("downloads-list"),
+    extensionPathInput: document.getElementById("extension-path-input"),
+    btnInstallExtension: document.getElementById("btn-install-extension"),
+    extensionsList: document.getElementById("extensions-list"),
     historySearch: document.getElementById("history-search"),
     btnClearHistory: document.getElementById("btn-clear-history"),
+    btnClearDownloads: document.getElementById("btn-clear-downloads"),
     settingAdblockGlobal: document.getElementById("setting-adblock-global"),
     settingsAdblockStats: document.getElementById("settings-adblock-stats"),
     settingSearchEngine: document.getElementById("setting-search-engine"),
     themeToggle: document.getElementById("theme-toggle"),
+    settingsFilterMeta: document.getElementById("settings-filter-meta"),
+    btnUpdateFilters: document.getElementById("btn-update-filters"),
+    customFilterPath: document.getElementById("custom-filter-path"),
+    btnLoadCustomFilter: document.getElementById("btn-load-custom-filter"),
+    settingsFilterStatus: document.getElementById("settings-filter-status"),
     errorToast: document.getElementById("error-toast"),
   };
 
   let toastTimer = null;
   let historySearchTimer = null;
+  let contextMenuTabId = null;
 
   // ===========================
   // Theme Management
@@ -142,24 +196,70 @@
   // ===========================
   // Rendering Functions
   // ===========================
+  function openTabContextMenu(tab, x, y) {
+    contextMenuTabId = tab.id;
+    const pinItem = el.tabContextMenu.querySelector('[data-tab-action="pin"]');
+    const muteItem = el.tabContextMenu.querySelector('[data-tab-action="mute"]');
+    if (pinItem) pinItem.textContent = tab.is_pinned ? "Unpin Tab" : "Pin Tab";
+    if (muteItem) muteItem.textContent = tab.is_muted ? "Unmute Tab" : "Mute Tab";
+
+    el.tabContextMenu.classList.remove("hidden");
+    const maxLeft = Math.max(4, window.innerWidth - el.tabContextMenu.offsetWidth - 4);
+    const maxTop = Math.max(4, window.innerHeight - el.tabContextMenu.offsetHeight - 4);
+    el.tabContextMenu.style.left = `${Math.min(x, maxLeft)}px`;
+    el.tabContextMenu.style.top = `${Math.min(y, maxTop)}px`;
+  }
+
+  function closeTabContextMenu() {
+    if (contextMenuTabId === null) return;
+    contextMenuTabId = null;
+    el.tabContextMenu.classList.add("hidden");
+  }
+
   function renderTabs() {
     el.tabList.textContent = "";
     for (const tab of state.tabs) {
       const isActive = tab.id === state.active_tab_id;
       const item = document.createElement("div");
-      item.className = "tab-item" + (isActive ? " is-active" : "");
+      item.className =
+        "tab-item" +
+        (isActive ? " is-active" : "") +
+        (tab.is_pinned ? " is-pinned" : "") +
+        (tab.is_muted ? " is-muted" : "");
       item.setAttribute("role", "tab");
       item.setAttribute("aria-selected", String(isActive));
       item.setAttribute("tabindex", isActive ? "0" : "-1");
       item.title = tab.title || tab.url || "New Tab";
 
-      const indicator = document.createElement("span");
-      indicator.className = tab.is_loading ? "tab-spinner" : "tab-dot";
-      indicator.setAttribute("aria-hidden", "true");
+      if (tab.is_pinned) {
+        const pinIcon = document.createElement("span");
+        pinIcon.className = "tab-pin-icon";
+        pinIcon.setAttribute("aria-hidden", "true");
+        pinIcon.innerHTML =
+          '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M9.8 2.2l4 4-1.4 1.4-1-.4-2.5 2.5.4 2.1-1.1 1.1-2.3-2.3-2.9 2.9-.7-.7 2.9-2.9L2.9 7.6 4 6.5l2.1.4 2.5-2.5-.4-1 1.6-1.2z" fill="currentColor"/></svg>';
+        item.appendChild(pinIcon);
+      } else {
+        const indicator = document.createElement("span");
+        indicator.className = tab.is_loading ? "tab-spinner" : "tab-dot";
+        indicator.setAttribute("aria-hidden", "true");
+        item.appendChild(indicator);
+      }
 
       const title = document.createElement("span");
       title.className = "tab-title";
       title.textContent = tab.title || tab.url || "New Tab";
+
+      const muteBtn = document.createElement("button");
+      muteBtn.type = "button";
+      muteBtn.className = "tab-mute-btn";
+      muteBtn.title = tab.is_muted ? "Unmute Tab" : "Mute Tab";
+      muteBtn.setAttribute(
+        "aria-label",
+        tab.is_muted ? `Unmute ${title.textContent}` : `Mute ${title.textContent}`
+      );
+      muteBtn.innerHTML = tab.is_muted
+        ? '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2.5 6.2h2.6l3.4-2.8v9.2L5.1 9.8H2.5V6.2z" fill="currentColor"/><path d="M11.2 5.5l3.3 5M14.5 5.5l-3.3 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
+        : '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2.5 6.2h2.6l3.4-2.8v9.2L5.1 9.8H2.5V6.2z" fill="currentColor"/><path d="M11 5.6a3.5 3.5 0 0 1 0 4.8M12.8 4a5.8 5.8 0 0 1 0 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
 
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
@@ -170,8 +270,15 @@
         '<svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 
       item.addEventListener("click", (e) => {
-        if (e.target.closest(".tab-close-btn")) return;
+        if (e.target.closest(".tab-close-btn") || e.target.closest(".tab-mute-btn")) {
+          return;
+        }
         sendCommand("SwitchTab", { tab_id: tab.id });
+      });
+
+      item.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        openTabContextMenu(tab, e.clientX, e.clientY);
       });
 
       item.addEventListener("keydown", (e) => {
@@ -181,13 +288,18 @@
         }
       });
 
+      muteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        sendCommand("MuteTab", { tab_id: tab.id });
+      });
+
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         sendCommand("CloseTab", { tab_id: tab.id });
       });
 
-      item.appendChild(indicator);
       item.appendChild(title);
+      item.appendChild(muteBtn);
       item.appendChild(closeBtn);
       el.tabList.appendChild(item);
     }
@@ -213,6 +325,15 @@
       el.omniboxInput.value = state.current_url || "";
     }
 
+    const activeTab = state.tabs.find((t) => t.id === state.active_tab_id);
+    const zoom = activeTab && typeof activeTab.zoom_factor === "number" ? activeTab.zoom_factor : 1.0;
+    const showZoom = Math.abs(zoom - 1.0) > 0.001;
+    el.btnZoomPill.classList.toggle("hidden", !showZoom);
+    el.omniboxForm.classList.toggle("has-zoom", showZoom);
+    if (showZoom) {
+      el.btnZoomPill.textContent = `${Math.round(zoom * 100)}%`;
+    }
+
     el.btnBookmark.classList.toggle("is-bookmarked", state.is_bookmarked);
     el.btnBookmark.setAttribute("aria-pressed", String(state.is_bookmarked));
     el.btnBookmark.title = state.is_bookmarked
@@ -233,6 +354,25 @@
     el.settingSearchEngine.value = state.search_engine || "duckduckgo";
     el.settingsAdblockStats.textContent =
       `This tab blocked: ${state.per_tab_blocked_count ?? 0} | Total blocked: ${state.global_blocked_count ?? 0}`;
+
+    if (el.settingsFilterMeta) {
+      const count = Number(state.filters_rule_count || 0).toLocaleString();
+      const updated = state.filters_last_updated
+        ? `Updated ${state.filters_last_updated}`
+        : "Never updated";
+      el.settingsFilterMeta.textContent = `${count} rules loaded · ${updated}`;
+    }
+    if (el.btnUpdateFilters) {
+      el.btnUpdateFilters.disabled = Boolean(state.filters_updating);
+      el.btnUpdateFilters.textContent = state.filters_updating
+        ? "Updating..."
+        : "Update EasyList & EasyPrivacy";
+    }
+    if (el.settingsFilterStatus) {
+      const msg = state.filters_status_message || "";
+      el.settingsFilterStatus.textContent = msg;
+      el.settingsFilterStatus.classList.toggle("hidden", !msg);
+    }
   }
 
   function renderBookmarks() {
@@ -337,14 +477,260 @@
     }
   }
 
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    const val = bytes / Math.pow(1024, exp);
+    return `${val >= 10 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
+  }
+
+  function formatDownloadState(stateVal) {
+    switch (stateVal) {
+      case "in_progress":
+        return "In Progress";
+      case "completed":
+        return "Completed";
+      case "interrupted":
+        return "Interrupted";
+      case "cancelled":
+        return "Cancelled";
+      default:
+        return String(stateVal || "");
+    }
+  }
+
+  function updateDownloadsBadge() {
+    if (!el.downloadsBadge) return;
+    const activeCount = (state.downloads || []).filter(
+      (d) => d.state === "in_progress"
+    ).length;
+    el.downloadsBadge.textContent = String(activeCount);
+    el.downloadsBadge.classList.toggle("hidden", activeCount === 0);
+  }
+
+  function renderDownloads() {
+    updateDownloadsBadge();
+    if (!el.downloadsList) return;
+    el.downloadsList.textContent = "";
+
+    if (!state.downloads || state.downloads.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "drawer-empty";
+      empty.textContent = "No downloads yet.";
+      el.downloadsList.appendChild(empty);
+      return;
+    }
+
+    for (const item of state.downloads) {
+      const row = document.createElement("div");
+      row.className = "download-row";
+
+      const top = document.createElement("div");
+      top.className = "download-row-top";
+
+      const name = document.createElement("div");
+      name.className = "download-filename";
+      name.textContent = item.filename || item.url || "Download";
+      name.title = item.save_path || item.url || "";
+
+      const badge = document.createElement("span");
+      badge.className = `download-state-badge state-${item.state}`;
+      badge.textContent = formatDownloadState(item.state);
+
+      top.appendChild(name);
+      top.appendChild(badge);
+      row.appendChild(top);
+
+      const hasTotal = typeof item.total_bytes === "number" && item.total_bytes > 0;
+      const pct = hasTotal
+        ? Math.min(100, Math.round(((item.received_bytes || 0) / item.total_bytes) * 100))
+        : item.state === "completed"
+        ? 100
+        : 0;
+
+      if (item.state === "in_progress") {
+        const track = document.createElement("div");
+        track.className = "download-progress-track";
+        const bar = document.createElement("div");
+        bar.className = "download-progress-bar";
+        bar.style.width = `${pct}%`;
+        track.appendChild(bar);
+        row.appendChild(track);
+      }
+
+      const bottom = document.createElement("div");
+      bottom.className = "download-row-bottom";
+
+      const meta = document.createElement("span");
+      meta.className = "download-meta";
+      if (hasTotal) {
+        meta.textContent =
+          item.state === "in_progress"
+            ? `${pct}% — ${formatBytes(item.received_bytes)} / ${formatBytes(item.total_bytes)}`
+            : formatBytes(item.total_bytes);
+      } else {
+        meta.textContent = formatBytes(item.received_bytes || 0);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "download-actions";
+
+      if (item.state === "in_progress") {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "download-action-btn download-action-danger";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => {
+          sendCommand("CancelDownload", { id: item.id });
+        });
+        actions.appendChild(cancelBtn);
+      } else if (item.state === "completed") {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "download-action-btn";
+        openBtn.textContent = "Open";
+        openBtn.addEventListener("click", () => {
+          sendCommand("OpenDownloadFile", { id: item.id });
+        });
+        actions.appendChild(openBtn);
+      }
+
+      if (item.save_path) {
+        const folderBtn = document.createElement("button");
+        folderBtn.type = "button";
+        folderBtn.className = "download-action-btn";
+        folderBtn.textContent = "Folder";
+        folderBtn.addEventListener("click", () => {
+          sendCommand("OpenDownloadFolder", { id: item.id });
+        });
+        actions.appendChild(folderBtn);
+      }
+
+      bottom.appendChild(meta);
+      bottom.appendChild(actions);
+      row.appendChild(bottom);
+      el.downloadsList.appendChild(row);
+    }
+  }
+
+  function renderExtensions() {
+    if (!el.extensionsList) return;
+    el.extensionsList.textContent = "";
+
+    if (!state.extensions || state.extensions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "drawer-empty";
+      empty.textContent = "No extensions or userscripts installed.";
+      el.extensionsList.appendChild(empty);
+      return;
+    }
+
+    for (const ext of state.extensions) {
+      const row = document.createElement("div");
+      row.className = "extension-row";
+
+      const info = document.createElement("div");
+      info.className = "extension-info";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "extension-title-row";
+
+      const name = document.createElement("span");
+      name.className = "extension-name";
+      name.textContent = ext.name || ext.id;
+
+      const version = document.createElement("span");
+      version.className = "extension-version";
+      version.textContent = `v${ext.version || "1.0"}`;
+
+      const badge = document.createElement("span");
+      const isUserscript = ext.kind === "userscript";
+      badge.className =
+        "extension-kind-badge" + (isUserscript ? " is-userscript" : "");
+      badge.textContent = isUserscript ? "Userscript" : "MV3";
+
+      titleRow.appendChild(name);
+      titleRow.appendChild(version);
+      titleRow.appendChild(badge);
+      info.appendChild(titleRow);
+
+      const desc = document.createElement("div");
+      desc.className = "extension-desc";
+      desc.textContent = ext.description || ext.source_path || "";
+      desc.title = ext.source_path || "";
+      info.appendChild(desc);
+
+      const actions = document.createElement("div");
+      actions.className = "extension-actions";
+
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "toggle-switch";
+      toggleLabel.title = ext.enabled ? "Disable extension" : "Enable extension";
+      const toggleInput = document.createElement("input");
+      toggleInput.type = "checkbox";
+      toggleInput.checked = Boolean(ext.enabled);
+      toggleInput.setAttribute(
+        "aria-label",
+        `Toggle ${ext.name || ext.id}`
+      );
+      toggleInput.addEventListener("change", () => {
+        sendCommand("ToggleExtension", {
+          id: ext.id,
+          enabled: toggleInput.checked,
+        });
+      });
+      const slider = document.createElement("span");
+      slider.className = "toggle-slider";
+      toggleLabel.appendChild(toggleInput);
+      toggleLabel.appendChild(slider);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn-secondary btn-danger-text";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
+        sendCommand("RemoveExtension", { id: ext.id });
+      });
+
+      actions.appendChild(toggleLabel);
+      actions.appendChild(removeBtn);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      el.extensionsList.appendChild(row);
+    }
+  }
+
+  function renderFindBar() {
+    const isOpen = Boolean(state.findBar && state.findBar.open);
+    el.findBar.classList.toggle("hidden", !isOpen);
+    el.findCount.textContent = `${state.findBar.active_match ?? 0}/${state.findBar.total_matches ?? 0}`;
+  }
+
+  function renderIncognitoTheme() {
+    const isIncognito = Boolean(state.is_incognito);
+    document.documentElement.setAttribute(
+      "data-incognito",
+      isIncognito ? "true" : "false"
+    );
+    if (el.incognitoBadge) {
+      el.incognitoBadge.classList.toggle("hidden", !isIncognito);
+    }
+  }
+
   function renderAll() {
+    renderIncognitoTheme();
     renderTabs();
     renderToolbar();
+    renderFindBar();
     renderSettings();
     if (state.activeDrawer === "bookmarks") {
       renderBookmarks();
     } else if (state.activeDrawer === "history") {
       renderHistory();
+    } else if (state.activeDrawer === "downloads") {
+      renderDownloads();
     }
   }
 
@@ -359,6 +745,8 @@
     const panels = {
       bookmarks: { panel: el.panelBookmarks, btn: el.btnPanelBookmarks },
       history: { panel: el.panelHistory, btn: el.btnPanelHistory },
+      downloads: { panel: el.panelDownloads, btn: el.btnPanelDownloads },
+      extensions: { panel: el.panelExtensions, btn: el.btnPanelExtensions },
       settings: { panel: el.panelSettings, btn: el.btnPanelSettings },
     };
 
@@ -386,6 +774,12 @@
       const query = el.historySearch.value.trim() || null;
       sendCommand("GetHistory", { query, limit: 100 });
       renderHistory();
+    } else if (name === "downloads") {
+      sendCommand("GetDownloads");
+      renderDownloads();
+    } else if (name === "extensions") {
+      sendCommand("GetExtensions");
+      renderExtensions();
     } else if (name === "settings") {
       renderSettings();
     }
@@ -432,9 +826,68 @@
         state.history = Array.isArray(payload.entries) ? payload.entries : [];
         renderHistory();
         break;
+      case "DownloadsData":
+        state.downloads = Array.isArray(payload.items) ? payload.items : [];
+        renderDownloads();
+        break;
+      case "ExtensionsData":
+        state.extensions = Array.isArray(payload.items) ? payload.items : [];
+        renderExtensions();
+        break;
+      case "DownloadProgress": {
+        const item = payload && payload.item;
+        if (item && typeof item.id === "number") {
+          const idx = state.downloads.findIndex((d) => d.id === item.id);
+          if (idx >= 0) {
+            state.downloads[idx] = item;
+          } else {
+            state.downloads.unshift(item);
+          }
+          renderDownloads();
+        }
+        break;
+      }
       case "ErrorToast":
         showToast(payload.message);
         break;
+      case "FilterUpdateStatus":
+        state.filters_updating = Boolean(payload.updating);
+        if (typeof payload.rule_count === "number") {
+          state.filters_rule_count = payload.rule_count;
+        }
+        if (payload.last_updated !== undefined) {
+          state.filters_last_updated = payload.last_updated;
+        }
+        state.filters_status_message = payload.message || "";
+        renderSettings();
+        break;
+      case "FocusOmnibox":
+        el.omniboxInput.focus();
+        el.omniboxInput.select();
+        break;
+      case "OpenPanel":
+        if (payload && payload.panel) {
+          openDrawer(payload.panel);
+        }
+        break;
+      case "FindBarState": {
+        const wasOpen = Boolean(state.findBar && state.findBar.open);
+        state.findBar = {
+          open: Boolean(payload.open),
+          query: payload.query || "",
+          active_match: payload.active_match ?? 0,
+          total_matches: payload.total_matches ?? 0,
+        };
+        if (state.findBar.open && el.findInput.value !== state.findBar.query && !wasOpen) {
+          el.findInput.value = state.findBar.query;
+        }
+        renderFindBar();
+        if (state.findBar.open && !wasOpen) {
+          el.findInput.focus();
+          el.findInput.select();
+        }
+        break;
+      }
       default:
         break;
     }
@@ -459,6 +912,9 @@
           url,
           is_loading: false,
           blocked_count: 0,
+          zoom_factor: 1.0,
+          is_pinned: false,
+          is_muted: false,
         });
         state.active_tab_id = id;
         state.current_url = url;
@@ -579,6 +1035,26 @@
         state.history = [];
         renderHistory();
         break;
+      case "GetDownloads":
+        state.downloads = [...previewMockDownloads];
+        renderDownloads();
+        break;
+      case "ClearDownloads":
+        previewMockDownloads = previewMockDownloads.filter(
+          (d) => d.state === "in_progress"
+        );
+        state.downloads = [...previewMockDownloads];
+        renderDownloads();
+        break;
+      case "CancelDownload": {
+        const target = previewMockDownloads.find((d) => d.id === payload.id);
+        if (target && target.state === "in_progress") {
+          target.state = "cancelled";
+        }
+        state.downloads = [...previewMockDownloads];
+        renderDownloads();
+        break;
+      }
       case "ToggleAdblock":
         if (payload && payload.scope === "global") {
           state.adblock_global_enabled = !state.adblock_global_enabled;
@@ -594,9 +1070,150 @@
           renderSettings();
         }
         break;
+      case "SetZoom": {
+        const active = state.tabs.find((t) => t.id === state.active_tab_id);
+        if (active) {
+          const steps = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+          const cur = active.zoom_factor ?? 1.0;
+          if (payload.direction === "reset") {
+            active.zoom_factor = 1.0;
+          } else if (payload.direction === "in") {
+            active.zoom_factor = steps.find((s) => s > cur + 1e-6) ?? 2.0;
+          } else if (payload.direction === "out") {
+            active.zoom_factor = [...steps].reverse().find((s) => s < cur - 1e-6) ?? 0.5;
+          }
+          renderToolbar();
+        }
+        break;
+      }
+      case "FindInPage": {
+        state.findBar.open = true;
+        state.findBar.query = (payload && payload.query) || "";
+        renderFindBar();
+        break;
+      }
+      case "CloseFindBar": {
+        state.findBar.open = false;
+        state.findBar.active_match = 0;
+        state.findBar.total_matches = 0;
+        renderFindBar();
+        break;
+      }
+      case "PinTab": {
+        const target = state.tabs.find((t) => t.id === payload.tab_id);
+        if (target) {
+          target.is_pinned = !target.is_pinned;
+          state.tabs = [
+            ...state.tabs.filter((t) => t.is_pinned),
+            ...state.tabs.filter((t) => !t.is_pinned),
+          ];
+          renderTabs();
+        }
+        break;
+      }
+      case "MuteTab": {
+        const target = state.tabs.find((t) => t.id === payload.tab_id);
+        if (target) {
+          target.is_muted = !target.is_muted;
+          renderTabs();
+        }
+        break;
+      }
+      case "ShortcutAction":
+        if (payload && payload.action === "new_tab") {
+          handleStandaloneCommand("NewTab", { url: null });
+        } else if (payload && payload.action === "close_tab") {
+          const active = state.tabs.find((t) => t.id === state.active_tab_id);
+          if (!active || !active.is_pinned) {
+            handleStandaloneCommand("CloseTab", { tab_id: state.active_tab_id });
+          }
+        } else if (payload && payload.action === "open_history") {
+          openDrawer("history");
+        } else if (payload && payload.action === "open_downloads") {
+          openDrawer("downloads");
+        } else if (payload && payload.action === "bookmark_page") {
+          handleStandaloneCommand("ToggleBookmark");
+        } else if (payload && payload.action === "find_in_page") {
+          state.findBar.open = true;
+          renderFindBar();
+          el.findInput.focus();
+        } else if (payload && payload.action === "zoom_in") {
+          handleStandaloneCommand("SetZoom", { direction: "in" });
+        } else if (payload && payload.action === "zoom_out") {
+          handleStandaloneCommand("SetZoom", { direction: "out" });
+        } else if (payload && payload.action === "zoom_reset") {
+          handleStandaloneCommand("SetZoom", { direction: "reset" });
+        } else if (payload && payload.action === "new_incognito_window") {
+          handleStandaloneCommand("NewIncognitoWindow");
+        }
+        break;
+      case "NewIncognitoWindow":
+        state.is_incognito = !state.is_incognito;
+        renderAll();
+        break;
+      case "UpdateAdblockFilters":
+        state.filters_updating = false;
+        state.filters_rule_count = 75432;
+        state.filters_last_updated = "Preview Mode";
+        state.filters_status_message = "Updated EasyList & EasyPrivacy (75432 rules).";
+        renderSettings();
+        break;
+      case "LoadCustomFiltersFile":
+        state.filters_status_message =
+          payload && payload.path
+            ? `Loaded custom filter file: ${payload.path}`
+            : "Please enter a filter file path.";
+        renderSettings();
+        break;
       default:
         break;
     }
+  }
+
+  function resolveShortcut(e) {
+    const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+    const alt = e.altKey && !e.ctrlKey && !e.metaKey;
+    const shift = e.shiftKey;
+    const key = (e.key || "").toLowerCase();
+
+    if (e.key === "F5" && !ctrl && !alt && !shift) return "reload";
+    if (e.key === "F5" && ctrl && !shift) return "hard_reload";
+    if (e.key === "F11" && !ctrl && !alt && !shift) return "toggle_fullscreen";
+    if (e.key === "F12" && !ctrl && !alt && !shift) return "open_dev_tools";
+    if (e.key === "Escape" && !ctrl && !alt && !shift) return "stop_or_escape";
+
+    if (alt && !shift) {
+      if (e.key === "ArrowLeft") return "back";
+      if (e.key === "ArrowRight") return "forward";
+      if (key === "d") return "focus_omnibox";
+    }
+
+    if (ctrl && !shift) {
+      if (key === "t") return "new_tab";
+      if (key === "w" || e.key === "F4") return "close_tab";
+      if (e.key === "Tab") return "next_tab";
+      if (key === "l") return "focus_omnibox";
+      if (key === "r") return "reload";
+      if (key === "d") return "bookmark_page";
+      if (key === "h") return "open_history";
+      if (key === "j") return "open_downloads";
+      if (key === "f") return "find_in_page";
+      if (key === "=" || key === "+" || e.code === "NumpadAdd") return "zoom_in";
+      if (key === "-" || e.code === "NumpadSubtract") return "zoom_out";
+      if (key === "0" || e.code === "Numpad0") return "zoom_reset";
+      if (key >= "1" && key <= "8") return "select_tab" + key;
+      if (key === "9") return "select_last_tab";
+    }
+
+    if (ctrl && shift) {
+      if (key === "t") return "reopen_closed_tab";
+      if (e.key === "Tab") return "prev_tab";
+      if (key === "r") return "hard_reload";
+      if (key === "i") return "open_dev_tools";
+      if (key === "n") return "new_incognito_window";
+    }
+
+    return null;
   }
 
   // ===========================
@@ -606,6 +1223,12 @@
     el.btnNewTab.addEventListener("click", () => {
       sendCommand("NewTab", { url: null });
     });
+
+    if (el.btnNewIncognito) {
+      el.btnNewIncognito.addEventListener("click", () => {
+        sendCommand("NewIncognitoWindow");
+      });
+    }
 
     el.btnBack.addEventListener("click", () => sendCommand("Back"));
     el.btnForward.addEventListener("click", () => sendCommand("Forward"));
@@ -629,6 +1252,69 @@
       sendCommand("ToggleBookmark");
     });
 
+    el.btnZoomPill.addEventListener("click", () => {
+      sendCommand("SetZoom", { direction: "reset" });
+    });
+
+    el.findInput.addEventListener("input", () => {
+      sendCommand("FindInPage", {
+        query: el.findInput.value,
+        direction: "next",
+      });
+    });
+
+    el.findInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        sendCommand("FindInPage", {
+          query: el.findInput.value,
+          direction: e.shiftKey ? "prev" : "next",
+        });
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        sendCommand("CloseFindBar");
+      }
+    });
+
+    el.btnFindPrev.addEventListener("click", () => {
+      sendCommand("FindInPage", {
+        query: el.findInput.value,
+        direction: "prev",
+      });
+    });
+
+    el.btnFindNext.addEventListener("click", () => {
+      sendCommand("FindInPage", {
+        query: el.findInput.value,
+        direction: "next",
+      });
+    });
+
+    el.btnFindClose.addEventListener("click", () => {
+      sendCommand("CloseFindBar");
+    });
+
+    el.tabContextMenu.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-tab-action]");
+      if (!btn || contextMenuTabId === null) return;
+      const tabId = contextMenuTabId;
+      const action = btn.getAttribute("data-tab-action");
+      closeTabContextMenu();
+      if (action === "pin") {
+        sendCommand("PinTab", { tab_id: tabId });
+      } else if (action === "mute") {
+        sendCommand("MuteTab", { tab_id: tabId });
+      } else if (action === "close") {
+        sendCommand("CloseTab", { tab_id: tabId });
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#tab-context-menu")) {
+        closeTabContextMenu();
+      }
+    });
+
     el.btnAdblock.addEventListener("click", () => {
       sendCommand("ToggleAdblock", { scope: "session" });
     });
@@ -637,6 +1323,14 @@
       openDrawer("bookmarks")
     );
     el.btnPanelHistory.addEventListener("click", () => openDrawer("history"));
+    el.btnPanelDownloads.addEventListener("click", () =>
+      openDrawer("downloads")
+    );
+    if (el.btnPanelExtensions) {
+      el.btnPanelExtensions.addEventListener("click", () =>
+        openDrawer("extensions")
+      );
+    }
     el.btnPanelSettings.addEventListener("click", () => openDrawer("settings"));
 
     document.querySelectorAll("[data-close-drawer]").forEach((btn) => {
@@ -655,6 +1349,29 @@
       sendCommand("ClearHistory");
     });
 
+    el.btnClearDownloads.addEventListener("click", () => {
+      sendCommand("ClearDownloads");
+    });
+
+    if (el.btnInstallExtension && el.extensionPathInput) {
+      const submitExtensionInstall = () => {
+        const path = el.extensionPathInput.value.trim();
+        if (!path) {
+          showToast("Enter a folder path or .user.js file path.");
+          return;
+        }
+        sendCommand("InstallExtension", { path });
+        el.extensionPathInput.value = "";
+      };
+      el.btnInstallExtension.addEventListener("click", submitExtensionInstall);
+      el.extensionPathInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitExtensionInstall();
+        }
+      });
+    }
+
     el.settingAdblockGlobal.addEventListener("change", () => {
       sendCommand("ToggleAdblock", { scope: "global" });
     });
@@ -667,33 +1384,52 @@
       applyTheme(el.themeToggle.value);
     });
 
-    // Global keyboard shortcuts
+    if (el.btnUpdateFilters) {
+      el.btnUpdateFilters.addEventListener("click", () => {
+        sendCommand("UpdateAdblockFilters");
+      });
+    }
+
+    if (el.btnLoadCustomFilter) {
+      el.btnLoadCustomFilter.addEventListener("click", () => {
+        const path = el.customFilterPath ? el.customFilterPath.value.trim() : "";
+        sendCommand("LoadCustomFiltersFile", { path });
+      });
+    }
+
+    // Global keyboard shortcuts (Layer 1: Top Chrome focused)
     window.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
-        e.preventDefault();
-        el.omniboxInput.focus();
-        el.omniboxInput.select();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") {
-        e.preventDefault();
-        sendCommand("NewTab", { url: null });
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w") {
-        e.preventDefault();
-        sendCommand("CloseTab", { tab_id: state.active_tab_id });
-      } else if (
-        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") ||
-        e.key === "F5"
-      ) {
-        e.preventDefault();
-        sendCommand(state.is_loading ? "Stop" : "Reload");
-      } else if (e.key === "Escape") {
-        if (state.activeDrawer !== null) {
+      const action = resolveShortcut(e);
+      if (!action) return;
+
+      if (action === "stop_or_escape") {
+        if (contextMenuTabId !== null) {
+          e.preventDefault();
+          closeTabContextMenu();
+        } else if (state.findBar && state.findBar.open) {
+          e.preventDefault();
+          sendCommand("CloseFindBar");
+        } else if (state.activeDrawer !== null) {
           e.preventDefault();
           closeDrawer();
         } else if (document.activeElement === el.omniboxInput) {
+          e.preventDefault();
           el.omniboxInput.value = state.current_url || "";
           el.omniboxInput.blur();
+        } else {
+          sendCommand("ShortcutAction", { action });
         }
+        return;
       }
+
+      e.preventDefault();
+      if (action === "focus_omnibox") {
+        el.omniboxInput.focus();
+        el.omniboxInput.select();
+        return;
+      }
+
+      sendCommand("ShortcutAction", { action });
     });
   }
 

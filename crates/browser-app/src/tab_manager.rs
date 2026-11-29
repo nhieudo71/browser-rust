@@ -2,28 +2,402 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use adblock_core::AdblockEngine;
+use storage::DownloadState;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event_loop::EventLoopProxy,
-    window::Window,
+    window::{Window, WindowId},
 };
 use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
+#[cfg(target_os = "windows")]
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+#[cfg(target_os = "windows")]
+use windows_core::Interface;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::adblock_interceptor::{attach_adblock_interceptor, build_cosmetic_injection_script};
-use crate::ipc::{IpcCommand, TabSummary};
+use crate::ipc::{ContentIpcMessage, FindDirection, IpcCommand, TabSummary, ZoomDirection};
 
 pub const DEFAULT_NEW_TAB_URL: &str = "https://duckduckgo.com";
 pub const CHROME_HEIGHT: f64 = 76.0;
+pub const FIND_BAR_HEIGHT: f64 = 40.0;
+pub const MAX_CLOSED_TABS: usize = 25;
+pub const ZOOM_STEPS: &[f64] = &[0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// Initialization script injected into every Content WebView for Find-in-Page highlighting.
+pub const CONTENT_FIND_IN_PAGE_INIT_JS: &str = r#"(() => {
+  if (window.__browserRustFindInit) return;
+  window.__browserRustFindInit = true;
+
+  const state = { query: '', marks: [], activeIndex: -1 };
+
+  function postFindResult(activeMatch, totalMatches) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify({
+        type: 'FindResult',
+        payload: { active_match: activeMatch, total_matches: totalMatches }
+      }));
+    }
+  }
+
+  function clearHighlights() {
+    const existing = document.querySelectorAll('mark[data-br-find="1"]');
+    const parents = new Set();
+    for (const mark of existing) {
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      parents.add(parent);
+      const textNode = document.createTextNode(mark.textContent || '');
+      parent.replaceChild(textNode, mark);
+    }
+    for (const parent of parents) {
+      parent.normalize();
+    }
+    state.query = '';
+    state.marks = [];
+    state.activeIndex = -1;
+  }
+
+  function applyActiveStyle() {
+    for (let i = 0; i < state.marks.length; i++) {
+      const mark = state.marks[i];
+      if (i === state.activeIndex) {
+        mark.style.backgroundColor = '#f97316';
+        mark.style.color = '#ffffff';
+      } else {
+        mark.style.backgroundColor = '#fde047';
+        mark.style.color = '#111827';
+      }
+    }
+    const active = state.marks[state.activeIndex];
+    if (active && typeof active.scrollIntoView === 'function') {
+      active.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
+  }
+
+  function collectMatches(query) {
+    clearHighlights();
+    const qLower = query.toLowerCase();
+    if (!qLower || !document.body) {
+      return;
+    }
+
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (!node.nodeValue || !node.nodeValue.trim()) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          const parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          const tag = parent.tagName;
+          if (
+            tag === 'SCRIPT' ||
+            tag === 'STYLE' ||
+            tag === 'NOSCRIPT' ||
+            tag === 'TEXTAREA' ||
+            tag === 'INPUT' ||
+            tag === 'SELECT' ||
+            parent.closest('mark[data-br-find="1"]')
+          ) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      }
+    );
+
+    const textNodes = [];
+    let current;
+    while ((current = walker.nextNode())) {
+      if (current.nodeValue.toLowerCase().includes(qLower)) {
+        textNodes.push(current);
+      }
+    }
+
+    const marks = [];
+    for (const node of textNodes) {
+      const text = node.nodeValue;
+      const lower = text.toLowerCase();
+      let idx = 0;
+      let matchIdx = lower.indexOf(qLower, idx);
+      if (matchIdx === -1) continue;
+
+      const frag = document.createDocumentFragment();
+      while (matchIdx !== -1) {
+        if (matchIdx > idx) {
+          frag.appendChild(document.createTextNode(text.slice(idx, matchIdx)));
+        }
+        const mark = document.createElement('mark');
+        mark.setAttribute('data-br-find', '1');
+        mark.style.padding = '0';
+        mark.style.borderRadius = '2px';
+        mark.style.backgroundColor = '#fde047';
+        mark.style.color = '#111827';
+        mark.textContent = text.slice(matchIdx, matchIdx + query.length);
+        frag.appendChild(mark);
+        marks.push(mark);
+        idx = matchIdx + query.length;
+        matchIdx = lower.indexOf(qLower, idx);
+      }
+      if (idx < text.length) {
+        frag.appendChild(document.createTextNode(text.slice(idx)));
+      }
+      if (node.parentNode) {
+        node.parentNode.replaceChild(frag, node);
+      }
+    }
+
+    state.query = query;
+    state.marks = marks;
+  }
+
+  window.__browserRustFind = (query, backward) => {
+    const q = typeof query === 'string' ? query : '';
+    if (!q) {
+      clearHighlights();
+      postFindResult(0, 0);
+      return;
+    }
+
+    const canReuse =
+      state.query === q &&
+      state.marks.length > 0 &&
+      state.marks[0].isConnected;
+
+    if (canReuse) {
+      const len = state.marks.length;
+      state.activeIndex = (state.activeIndex + (backward ? -1 : 1) + len) % len;
+    } else {
+      collectMatches(q);
+      if (state.marks.length > 0) {
+        state.activeIndex = backward ? state.marks.length - 1 : 0;
+      } else {
+        state.activeIndex = -1;
+      }
+    }
+
+    if (state.marks.length > 0 && state.activeIndex >= 0) {
+      applyActiveStyle();
+      postFindResult(state.activeIndex + 1, state.marks.length);
+    } else {
+      postFindResult(0, 0);
+    }
+  };
+
+  window.__browserRustClearFind = () => {
+    clearHighlights();
+  };
+})();"#;
+
+/// Initialization script injected into every Content WebView to intercept Chrome-standard
+/// keyboard shortcuts (Layer 2) and forward them via `ContentIpcMessage::ContentShortcut`.
+pub const CONTENT_SHORTCUT_INIT_JS: &str = r#"(() => {
+  if (window.__browserRustShortcutsInit) return;
+  window.__browserRustShortcutsInit = true;
+
+  function resolveShortcut(e) {
+    const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+    const alt = e.altKey && !e.ctrlKey && !e.metaKey;
+    const shift = e.shiftKey;
+    const key = (e.key || '').toLowerCase();
+
+    if (e.key === 'F5' && !ctrl && !alt && !shift) return 'reload';
+    if (e.key === 'F5' && ctrl && !shift) return 'hard_reload';
+    if (e.key === 'F11' && !ctrl && !alt && !shift) return 'toggle_fullscreen';
+    if (e.key === 'F12' && !ctrl && !alt && !shift) return 'open_dev_tools';
+    if (e.key === 'Escape' && !ctrl && !alt && !shift) return 'stop_or_escape';
+
+    if (alt && !shift) {
+      if (e.key === 'ArrowLeft') return 'back';
+      if (e.key === 'ArrowRight') return 'forward';
+      if (key === 'd') return 'focus_omnibox';
+    }
+
+    if (ctrl && !shift) {
+      if (key === 't') return 'new_tab';
+      if (key === 'w' || e.key === 'F4') return 'close_tab';
+      if (e.key === 'Tab') return 'next_tab';
+      if (key === 'l') return 'focus_omnibox';
+      if (key === 'r') return 'reload';
+      if (key === 'd') return 'bookmark_page';
+      if (key === 'h') return 'open_history';
+      if (key === 'j') return 'open_downloads';
+      if (key === 'f') return 'find_in_page';
+      if (key === '=' || key === '+' || e.code === 'NumpadAdd') return 'zoom_in';
+      if (key === '-' || e.code === 'NumpadSubtract') return 'zoom_out';
+      if (key === '0' || e.code === 'Numpad0') return 'zoom_reset';
+      if (key >= '1' && key <= '8') return 'select_tab' + key;
+      if (key === '9') return 'select_last_tab';
+    }
+
+    if (ctrl && shift) {
+      if (key === 't') return 'reopen_closed_tab';
+      if (e.key === 'Tab') return 'prev_tab';
+      if (key === 'r') return 'hard_reload';
+      if (key === 'i') return 'open_dev_tools';
+      if (key === 'n') return 'new_incognito_window';
+    }
+
+    return null;
+  }
+
+  window.addEventListener('keydown', (e) => {
+    const action = resolveShortcut(e);
+    if (!action) return;
+    if (action !== 'stop_or_escape') {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify({
+        type: 'ContentShortcut',
+        payload: { action }
+      }));
+    }
+  }, true);
+})();"#;
 
 /// Events dispatched to the `tao` main event loop from WebView callbacks.
 #[derive(Debug)]
 pub enum UserEvent {
-    IpcCommand(IpcCommand),
-    PageLoadStarted { tab_id: u64, url: String },
-    PageLoadFinished { tab_id: u64, url: String },
-    TitleChanged { tab_id: u64, title: String },
-    NavigationRequested { tab_id: u64, url: String },
-    AdBlocked { tab_id: u64 },
+    IpcCommand {
+        window_id: WindowId,
+        cmd: IpcCommand,
+    },
+    ContentIpc {
+        window_id: WindowId,
+        tab_id: u64,
+        msg: ContentIpcMessage,
+    },
+    PageLoadStarted {
+        window_id: WindowId,
+        tab_id: u64,
+        url: String,
+    },
+    PageLoadFinished {
+        window_id: WindowId,
+        tab_id: u64,
+        url: String,
+    },
+    TitleChanged {
+        window_id: WindowId,
+        tab_id: u64,
+        title: String,
+    },
+    NavigationRequested {
+        window_id: WindowId,
+        tab_id: u64,
+        url: String,
+    },
+    AdBlocked {
+        window_id: WindowId,
+        tab_id: u64,
+    },
+    DownloadStarted {
+        window_id: WindowId,
+        token: u64,
+        url: String,
+        filename: String,
+        save_path: String,
+        total_bytes: i64,
+    },
+    DownloadUpdated {
+        window_id: WindowId,
+        token: u64,
+        received_bytes: i64,
+        total_bytes: i64,
+        state: DownloadState,
+    },
+    FiltersUpdated {
+        success: bool,
+        rule_count: usize,
+        updated_at: Option<String>,
+        message: String,
+    },
+}
+
+/// Entry stored in the LIFO closed-tabs stack for `Ctrl+Shift+T` (`ReopenClosedTab`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ClosedTabStack {
+    entries: Vec<ClosedTabEntry>,
+}
+
+impl ClosedTabStack {
+    pub fn push(&mut self, url: String, title: String) {
+        let lower = url.trim().to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return;
+        }
+        if self.entries.len() >= MAX_CLOSED_TABS {
+            self.entries.remove(0);
+        }
+        self.entries.push(ClosedTabEntry { url, title });
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTabEntry> {
+        self.entries.pop()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Computes the target tab ID when cycling relative to `active_tab_id` with wrap-around.
+pub fn compute_relative_tab_id(
+    tab_order: &[u64],
+    active_tab_id: u64,
+    delta: isize,
+) -> Option<u64> {
+    if tab_order.is_empty() {
+        return None;
+    }
+    let len = tab_order.len() as isize;
+    let current = tab_order
+        .iter()
+        .position(|&id| id == active_tab_id)
+        .unwrap_or(0) as isize;
+    let next = (current + delta).rem_euclid(len) as usize;
+    tab_order.get(next).copied()
+}
+
+/// Computes the target tab ID at 0-based `idx` in `tab_order`.
+pub fn compute_tab_id_at_index(tab_order: &[u64], idx: usize) -> Option<u64> {
+    tab_order.get(idx).copied()
+}
+
+/// Computes the next zoom factor given `current` and `direction`, clamped to `ZOOM_STEPS`.
+pub fn compute_next_zoom(current: f64, direction: ZoomDirection) -> f64 {
+    match direction {
+        ZoomDirection::Reset => 1.0,
+        ZoomDirection::In => ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > current + 1e-6)
+            .unwrap_or_else(|| *ZOOM_STEPS.last().unwrap_or(&2.0)),
+        ZoomDirection::Out => ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < current - 1e-6)
+            .unwrap_or_else(|| *ZOOM_STEPS.first().unwrap_or(&0.5)),
+    }
+}
+
+/// Stably reorders `tab_order` so all pinned tabs remain contiguous at the left.
+pub fn reorder_tabs_for_pins(tab_order: &mut [u64], is_pinned: impl Fn(u64) -> bool) {
+    tab_order.sort_by_key(|&id| !is_pinned(id));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +415,9 @@ pub struct Tab {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub blocked_count: u64,
+    pub zoom_factor: f64,
+    pub is_pinned: bool,
+    pub is_muted: bool,
     pub webview: WebView,
     shared_url: Arc<RwLock<String>>,
     history_stack: Vec<String>,
@@ -87,18 +464,20 @@ impl Tab {
 pub fn compute_layout_rects(
     window_width: f64,
     window_height: f64,
+    find_bar_open: bool,
     drawer_open: bool,
     drawer_height: u32,
 ) -> (Rect, Rect) {
     let w = window_width.max(0.0);
     let h = window_height.max(0.0);
-    let available_for_drawer = (h - CHROME_HEIGHT).max(0.0);
+    let base_chrome = CHROME_HEIGHT + if find_bar_open { FIND_BAR_HEIGHT } else { 0.0 };
+    let available_for_drawer = (h - base_chrome).max(0.0);
     let effective_drawer = if drawer_open {
         (drawer_height as f64).min(available_for_drawer)
     } else {
         0.0
     };
-    let chrome_h = (CHROME_HEIGHT + effective_drawer).min(h);
+    let chrome_h = (base_chrome + effective_drawer).min(h);
     let content_h = (h - chrome_h).max(0.0);
 
     let chrome_rect = Rect {
@@ -114,11 +493,15 @@ pub fn compute_layout_rects(
 
 /// Manages the lifecycle, visibility, and bounds of all Content WebView tabs.
 pub struct TabManager {
+    window_id: WindowId,
+    is_incognito: bool,
     tabs: HashMap<u64, Tab>,
     tab_order: Vec<u64>,
+    closed_tabs: ClosedTabStack,
     active_tab_id: u64,
     next_tab_id: u64,
     window_size: LogicalSize<f64>,
+    find_bar_open: bool,
     drawer_open: bool,
     drawer_height: u32,
     proxy: EventLoopProxy<UserEvent>,
@@ -132,14 +515,19 @@ impl TabManager {
         window_size: LogicalSize<f64>,
         proxy: EventLoopProxy<UserEvent>,
         adblock_engine: Arc<AdblockEngine>,
+        is_incognito: bool,
         initial_url: Option<&str>,
     ) -> wry::Result<Self> {
         let mut manager = Self {
+            window_id: window.id(),
+            is_incognito,
             tabs: HashMap::new(),
             tab_order: Vec::new(),
+            closed_tabs: ClosedTabStack::default(),
             active_tab_id: 0,
             next_tab_id: 1,
             window_size,
+            find_bar_open: false,
             drawer_open: false,
             drawer_height: 0,
             proxy,
@@ -166,6 +554,7 @@ impl TabManager {
         compute_layout_rects(
             self.window_size.width,
             self.window_size.height,
+            self.find_bar_open,
             self.drawer_open,
             self.drawer_height,
         )
@@ -176,6 +565,7 @@ impl TabManager {
         compute_layout_rects(
             self.window_size.width,
             self.window_size.height,
+            self.find_bar_open,
             self.drawer_open,
             self.drawer_height,
         )
@@ -198,49 +588,81 @@ impl TabManager {
         }
 
         let bounds = self.content_rect();
+        let window_id = self.window_id;
         let proxy_load = self.proxy.clone();
         let proxy_title = self.proxy.clone();
         let proxy_nav = self.proxy.clone();
+        let proxy_ipc = self.proxy.clone();
 
-        let webview = WebViewBuilder::new()
+        let mut builder = WebViewBuilder::new()
             .with_url(&target_url)
             .with_bounds(bounds)
             .with_visible(true)
+            .with_initialization_script(CONTENT_SHORTCUT_INIT_JS)
+            .with_initialization_script(CONTENT_FIND_IN_PAGE_INIT_JS)
+            .with_ipc_handler(move |request| {
+                if let Ok(msg) = serde_json::from_str::<ContentIpcMessage>(request.body()) {
+                    let _ = proxy_ipc.send_event(UserEvent::ContentIpc {
+                        window_id,
+                        tab_id,
+                        msg,
+                    });
+                }
+            })
             .with_on_page_load_handler(move |event, loaded_url| match event {
                 PageLoadEvent::Started => {
                     let _ = proxy_load.send_event(UserEvent::PageLoadStarted {
+                        window_id,
                         tab_id,
                         url: loaded_url,
                     });
                 }
                 PageLoadEvent::Finished => {
                     let _ = proxy_load.send_event(UserEvent::PageLoadFinished {
+                        window_id,
                         tab_id,
                         url: loaded_url,
                     });
                 }
             })
             .with_document_title_changed_handler(move |title| {
-                let _ = proxy_title.send_event(UserEvent::TitleChanged { tab_id, title });
+                let _ = proxy_title.send_event(UserEvent::TitleChanged {
+                    window_id,
+                    tab_id,
+                    title,
+                });
             })
             .with_navigation_handler(move |nav_url| {
                 let _ = proxy_nav.send_event(UserEvent::NavigationRequested {
+                    window_id,
                     tab_id,
                     url: nav_url,
                 });
                 true
-            })
-            .build_as_child(window)?;
+            });
+
+        if self.is_incognito {
+            builder = builder.with_incognito(true);
+        }
+
+        let webview = builder.build_as_child(window)?;
 
         let shared_url = Arc::new(RwLock::new(target_url.clone()));
         if let Err(err) = attach_adblock_interceptor(
             &webview,
+            window_id,
             tab_id,
             Arc::clone(&shared_url),
             Arc::clone(&self.adblock_engine),
             self.proxy.clone(),
         ) {
             eprintln!("Warning: failed to attach adblock interceptor for tab {tab_id}: {err}");
+        }
+
+        if let Err(err) =
+            crate::download_manager::attach_download_handler(&webview, window_id, self.proxy.clone())
+        {
+            eprintln!("Warning: failed to attach download handler for tab {tab_id}: {err}");
         }
 
         let tab = Tab {
@@ -251,6 +673,9 @@ impl TabManager {
             can_go_back: false,
             can_go_forward: false,
             blocked_count: 0,
+            zoom_factor: 1.0,
+            is_pinned: false,
+            is_muted: false,
             webview,
             shared_url,
             history_stack: vec![target_url],
@@ -294,7 +719,9 @@ impl TabManager {
         };
 
         self.tab_order.remove(pos);
-        self.tabs.remove(&tab_id);
+        if let Some(removed) = self.tabs.remove(&tab_id) {
+            self.closed_tabs.push(removed.url, removed.title);
+        }
 
         if self.tab_order.is_empty() {
             self.create_tab(window, None)?;
@@ -313,6 +740,50 @@ impl TabManager {
         }
 
         Ok(())
+    }
+
+    /// Closes the currently active tab unless it is pinned (`Ctrl+W` protection).
+    pub fn close_active_tab(&mut self, window: &Window) -> wry::Result<()> {
+        let active_id = self.active_tab_id;
+        if self.tabs.get(&active_id).is_some_and(|t| t.is_pinned) {
+            return Ok(());
+        }
+        self.close_tab(window, active_id)
+    }
+
+    /// Pops the most recently closed HTTP(S) tab and reopens it.
+    pub fn reopen_closed_tab(&mut self, window: &Window) -> wry::Result<Option<u64>> {
+        let Some(entry) = self.closed_tabs.pop() else {
+            return Ok(None);
+        };
+        let tab_id = self.create_tab(window, Some(&entry.url))?;
+        Ok(Some(tab_id))
+    }
+
+    /// Switches to the tab at relative `delta` (`+1` next, `-1` previous) with wrap-around.
+    pub fn switch_tab_relative(&mut self, delta: isize) -> bool {
+        let Some(target_id) =
+            compute_relative_tab_id(&self.tab_order, self.active_tab_id, delta)
+        else {
+            return false;
+        };
+        self.switch_tab(target_id)
+    }
+
+    /// Switches to the tab at 0-based `idx` if present.
+    pub fn select_tab_by_index(&mut self, idx: usize) -> bool {
+        let Some(target_id) = compute_tab_id_at_index(&self.tab_order, idx) else {
+            return false;
+        };
+        self.switch_tab(target_id)
+    }
+
+    /// Switches to the last tab in `tab_order`.
+    pub fn select_last_tab(&mut self) -> bool {
+        let Some(&target_id) = self.tab_order.last() else {
+            return false;
+        };
+        self.switch_tab(target_id)
     }
 
     /// Updates stored window/drawer dimensions and resizes the active Content WebView.
@@ -343,6 +814,93 @@ impl TabManager {
 
     pub fn drawer_height(&self) -> u32 {
         self.drawer_height
+    }
+
+    pub fn find_bar_open(&self) -> bool {
+        self.find_bar_open
+    }
+
+    /// Updates `find_bar_open` and resizes the active Content WebView to match the new Chrome height.
+    pub fn set_find_bar_open(&mut self, open: bool) {
+        if self.find_bar_open == open {
+            return;
+        }
+        self.find_bar_open = open;
+        let rect = self.content_rect();
+        if let Some(active) = self.tabs.get(&self.active_tab_id) {
+            let _ = active.webview.set_bounds(rect);
+        }
+    }
+
+    /// Steps or resets zoom on the active tab via `wry::WebView::zoom`.
+    pub fn set_zoom(&mut self, direction: ZoomDirection) -> wry::Result<f64> {
+        let Some(tab) = self.tabs.get_mut(&self.active_tab_id) else {
+            return Ok(1.0);
+        };
+        let next = compute_next_zoom(tab.zoom_factor, direction);
+        tab.zoom_factor = next;
+        tab.webview.zoom(next)?;
+        Ok(next)
+    }
+
+    /// Toggles `is_pinned` for `tab_id` and stably keeps pinned tabs grouped on the left.
+    pub fn toggle_pin_tab(&mut self, tab_id: u64) -> bool {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return false;
+        };
+        tab.is_pinned = !tab.is_pinned;
+        let pinned_map: HashMap<u64, bool> =
+            self.tabs.iter().map(|(&id, t)| (id, t.is_pinned)).collect();
+        reorder_tabs_for_pins(&mut self.tab_order, |id| {
+            pinned_map.get(&id).copied().unwrap_or(false)
+        });
+        true
+    }
+
+    /// Toggles `is_muted` for `tab_id` via `ICoreWebView2_8::SetIsMuted`.
+    pub fn toggle_mute_tab(&mut self, tab_id: u64) -> Result<bool, String> {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return Err("Tab not found".to_string());
+        };
+        let next_muted = !tab.is_muted;
+        #[cfg(target_os = "windows")]
+        {
+            let core8: ICoreWebView2_8 = tab
+                .webview
+                .webview()
+                .cast()
+                .map_err(|e| format!("ICoreWebView2_8 cast failed: {e}"))?;
+            unsafe {
+                core8
+                    .SetIsMuted(next_muted)
+                    .map_err(|e| format!("SetIsMuted failed: {e}"))?;
+            }
+        }
+        tab.is_muted = next_muted;
+        Ok(next_muted)
+    }
+
+    /// Executes Find-in-Page highlight/scroll in the active Content WebView.
+    pub fn find_in_page_active(&self, query: &str, direction: FindDirection) -> wry::Result<()> {
+        let Some(tab) = self.tabs.get(&self.active_tab_id) else {
+            return Ok(());
+        };
+        let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+        let backward = matches!(direction, FindDirection::Prev);
+        let script = format!(
+            "if (typeof window.__browserRustFind === 'function') {{ window.__browserRustFind({q_json}, {backward}); }}"
+        );
+        tab.webview.evaluate_script(&script)
+    }
+
+    /// Clears Find-in-Page highlights in the active Content WebView.
+    pub fn clear_find_active(&self) -> wry::Result<()> {
+        let Some(tab) = self.tabs.get(&self.active_tab_id) else {
+            return Ok(());
+        };
+        tab.webview.evaluate_script(
+            "if (typeof window.__browserRustClearFind === 'function') { window.__browserRustClearFind(); }",
+        )
     }
 
     /// Navigates the active tab to `url`.
@@ -395,6 +953,23 @@ impl TabManager {
             }
         }
         Ok(())
+    }
+
+    /// Hard-reloads the active tab bypassing cache.
+    pub fn hard_reload_active(&mut self) -> wry::Result<()> {
+        if let Some(tab) = self.tabs.get_mut(&self.active_tab_id) {
+            tab.is_loading = true;
+            tab.blocked_count = 0;
+            tab.webview.evaluate_script("window.location.reload(true);")?;
+        }
+        Ok(())
+    }
+
+    /// Opens WebView2 DevTools for the active tab.
+    pub fn open_devtools_active(&self) {
+        if let Some(tab) = self.tabs.get(&self.active_tab_id) {
+            tab.webview.open_devtools();
+        }
     }
 
     pub fn on_page_load_started(&mut self, tab_id: u64, url: String) {
@@ -457,6 +1032,53 @@ impl TabManager {
         }
     }
 
+    /// Injects matching enabled extensions' CSS and JS (with storage bridge) into `tab_id`.
+    pub fn inject_extensions(
+        &self,
+        tab_id: u64,
+        url: &str,
+        ext_manager: &extensions::ExtensionManager,
+    ) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let payloads = ext_manager.matching_payloads_for_url(url);
+        for payload in payloads {
+            for css in &payload.css {
+                let script = extensions::build_css_injection_script(&payload.extension_id, css);
+                let _ = tab.webview.evaluate_script(&script);
+            }
+            for js in &payload.js {
+                let script = extensions::build_storage_bridge_script(&payload.extension_id, js);
+                let _ = tab.webview.evaluate_script(&script);
+            }
+        }
+    }
+
+    /// Resolves a pending `browser.storage.local` / `GM_*` Promise in `tab_id`.
+    pub fn resolve_extension_storage_callback(
+        &self,
+        tab_id: u64,
+        request_id: &str,
+        result_json: &str,
+    ) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let req_id_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            r#"(() => {{
+  const id = {req_id_json};
+  const cb = window.__browserRustExtCallbacks && window.__browserRustExtCallbacks[id];
+  if (typeof cb === 'function') {{
+    delete window.__browserRustExtCallbacks[id];
+    cb({result_json});
+  }}
+}})();"#
+        );
+        let _ = tab.webview.evaluate_script(&script);
+    }
+
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
         self.tab_order
             .iter()
@@ -467,6 +1089,9 @@ impl TabManager {
                 url: t.url.clone(),
                 is_loading: t.is_loading,
                 blocked_count: t.blocked_count,
+                zoom_factor: t.zoom_factor,
+                is_pinned: t.is_pinned,
+                is_muted: t.is_muted,
             })
             .collect()
     }
@@ -478,7 +1103,7 @@ mod tests {
 
     #[test]
     fn layout_rects_collapsed_drawer() {
-        let (chrome, content) = compute_layout_rects(1280.0, 800.0, false, 360);
+        let (chrome, content) = compute_layout_rects(1280.0, 800.0, false, false, 360);
         assert_eq!(chrome.position, LogicalPosition::new(0.0, 0.0).into());
         assert_eq!(chrome.size, LogicalSize::new(1280.0, 76.0).into());
         assert_eq!(content.position, LogicalPosition::new(0.0, 76.0).into());
@@ -487,14 +1112,109 @@ mod tests {
 
     #[test]
     fn layout_rects_expanded_and_clamped_drawer() {
-        let (chrome, content) = compute_layout_rects(1000.0, 600.0, true, 360);
+        let (chrome, content) = compute_layout_rects(1000.0, 600.0, false, true, 360);
         assert_eq!(chrome.size, LogicalSize::new(1000.0, 436.0).into());
         assert_eq!(content.position, LogicalPosition::new(0.0, 436.0).into());
         assert_eq!(content.size, LogicalSize::new(1000.0, 164.0).into());
 
         // Clamp when drawer_height exceeds available window height below chrome bar
-        let (chrome_clamped, content_clamped) = compute_layout_rects(800.0, 300.0, true, 500);
+        let (chrome_clamped, content_clamped) =
+            compute_layout_rects(800.0, 300.0, false, true, 500);
         assert_eq!(chrome_clamped.size, LogicalSize::new(800.0, 300.0).into());
         assert_eq!(content_clamped.size, LogicalSize::new(800.0, 0.0).into());
+    }
+
+    #[test]
+    fn layout_rects_with_find_bar_open() {
+        let (chrome, content) = compute_layout_rects(1280.0, 800.0, true, false, 360);
+        assert_eq!(chrome.size, LogicalSize::new(1280.0, 116.0).into());
+        assert_eq!(content.position, LogicalPosition::new(0.0, 116.0).into());
+        assert_eq!(content.size, LogicalSize::new(1280.0, 684.0).into());
+
+        let (chrome_both, content_both) = compute_layout_rects(1280.0, 800.0, true, true, 360);
+        assert_eq!(chrome_both.size, LogicalSize::new(1280.0, 476.0).into());
+        assert_eq!(content_both.position, LogicalPosition::new(0.0, 476.0).into());
+        assert_eq!(content_both.size, LogicalSize::new(1280.0, 324.0).into());
+    }
+
+    #[test]
+    fn zoom_stepping_clamps_bounds_and_resets() {
+        let mut z = 1.0;
+        let expected_up = [1.1, 1.25, 1.5, 1.75, 2.0, 2.0];
+        for expected in expected_up {
+            z = compute_next_zoom(z, ZoomDirection::In);
+            assert!((z - expected).abs() < 1e-6);
+        }
+
+        z = 1.0;
+        let expected_down = [0.9, 0.8, 0.75, 0.67, 0.5, 0.5];
+        for expected in expected_down {
+            z = compute_next_zoom(z, ZoomDirection::Out);
+            assert!((z - expected).abs() < 1e-6);
+        }
+
+        assert!((compute_next_zoom(1.75, ZoomDirection::Reset) - 1.0).abs() < 1e-6);
+        assert!((compute_next_zoom(0.5, ZoomDirection::Reset) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pinned_tab_ordering_keeps_pinned_left_stably() {
+        let mut order = vec![1, 2, 3, 4];
+        let mut pinned = std::collections::HashSet::new();
+        pinned.insert(3);
+        reorder_tabs_for_pins(&mut order, |id| pinned.contains(&id));
+        assert_eq!(order, vec![3, 1, 2, 4]);
+
+        pinned.insert(2);
+        reorder_tabs_for_pins(&mut order, |id| pinned.contains(&id));
+        assert_eq!(order, vec![3, 2, 1, 4]);
+
+        pinned.remove(&3);
+        reorder_tabs_for_pins(&mut order, |id| pinned.contains(&id));
+        assert_eq!(order, vec![2, 3, 1, 4]);
+    }
+
+    #[test]
+    fn closed_tab_stack_pushes_http_only_lifo_and_caps_size() {
+        let mut stack = ClosedTabStack::default();
+        assert_eq!(stack.pop(), None);
+
+        stack.push("about:blank".to_string(), "Blank".to_string());
+        stack.push("file:///C:/test.html".to_string(), "Local".to_string());
+        assert_eq!(stack.len(), 0);
+
+        for i in 0..30 {
+            stack.push(format!("https://example.com/{i}"), format!("Page {i}"));
+        }
+        assert_eq!(stack.len(), MAX_CLOSED_TABS);
+
+        let newest = stack.pop().expect("pop newest");
+        assert_eq!(newest.url, "https://example.com/29");
+        assert_eq!(newest.title, "Page 29");
+
+        // Drain remaining 24 entries; oldest surviving should be index 5.
+        let mut last = None;
+        while let Some(entry) = stack.pop() {
+            last = Some(entry);
+        }
+        assert_eq!(
+            last.expect("oldest surviving").url,
+            "https://example.com/5"
+        );
+        assert_eq!(stack.pop(), None);
+    }
+
+    #[test]
+    fn tab_index_and_relative_cycling_math() {
+        let order = [10, 20, 30, 40];
+        assert_eq!(compute_relative_tab_id(&order, 10, 1), Some(20));
+        assert_eq!(compute_relative_tab_id(&order, 40, 1), Some(10));
+        assert_eq!(compute_relative_tab_id(&order, 10, -1), Some(40));
+        assert_eq!(compute_relative_tab_id(&order, 30, -1), Some(20));
+        assert_eq!(compute_relative_tab_id(&[], 10, 1), None);
+
+        assert_eq!(compute_tab_id_at_index(&order, 0), Some(10));
+        assert_eq!(compute_tab_id_at_index(&order, 3), Some(40));
+        assert_eq!(compute_tab_id_at_index(&order, 4), None);
     }
 }

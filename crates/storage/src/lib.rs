@@ -10,7 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, Row, params};
 use thiserror::Error;
 
-pub use models::{Bookmark, BrowserSettings, HistoryEntry, SearchEngineId};
+pub use models::{
+    Bookmark, BrowserSettings, DownloadEntry, DownloadState, ExtensionKind, ExtensionRecord,
+    HistoryEntry, SearchEngineId,
+};
 
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -33,6 +36,20 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE INDEX IF NOT EXISTS idx_history_visited_at
     ON history (visited_at DESC);
 
+CREATE TABLE IF NOT EXISTS downloads (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    url            TEXT NOT NULL,
+    filename       TEXT NOT NULL,
+    save_path      TEXT NOT NULL,
+    total_bytes    INTEGER NOT NULL DEFAULT 0,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    state          TEXT NOT NULL,
+    started_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_downloads_started_at
+    ON downloads (id DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -40,6 +57,28 @@ CREATE TABLE IF NOT EXISTS settings (
 
 INSERT OR IGNORE INTO settings (key, value) VALUES ('adblock_enabled', 'true');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('default_search_engine', 'duckduckgo');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('filters_last_updated', '');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('filters_rule_count', '0');
+
+CREATE TABLE IF NOT EXISTS extensions (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    version      TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL,
+    source_path  TEXT NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    has_popup    INTEGER NOT NULL DEFAULT 0,
+    installed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS extension_storage (
+    extension_id TEXT NOT NULL,
+    key          TEXT NOT NULL,
+    value_json   TEXT NOT NULL,
+    PRIMARY KEY (extension_id, key),
+    FOREIGN KEY (extension_id) REFERENCES extensions(id) ON DELETE CASCADE
+);
 "#;
 
 /// Errors returned by the `storage` crate.
@@ -122,6 +161,21 @@ impl Storage {
             url: row.get(1)?,
             title: row.get(2)?,
             visited_at: row.get(3)?,
+        })
+    }
+
+    fn map_download_entry(row: &Row<'_>) -> rusqlite::Result<DownloadEntry> {
+        let state_raw: String = row.get(6)?;
+        let state = DownloadState::from_str(&state_raw).unwrap_or(DownloadState::Interrupted);
+        Ok(DownloadEntry {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            filename: row.get(2)?,
+            save_path: row.get(3)?,
+            total_bytes: row.get(4)?,
+            received_bytes: row.get(5)?,
+            state,
+            started_at: row.get(7)?,
         })
     }
 
@@ -257,11 +311,105 @@ impl Storage {
         Ok(())
     }
 
+    /// Inserts a new download record in `InProgress` state and returns it.
+    pub fn create_download(
+        &self,
+        url: &str,
+        filename: &str,
+        save_path: &str,
+        total_bytes: i64,
+    ) -> Result<DownloadEntry, StorageError> {
+        let conn = self.lock_conn()?;
+        let started_at = Self::now_unix_secs().to_string();
+        let entry = conn.query_row(
+            "INSERT INTO downloads (url, filename, save_path, total_bytes, received_bytes, state, started_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
+             RETURNING id, url, filename, save_path, total_bytes, received_bytes, state, started_at",
+            params![
+                url,
+                filename,
+                save_path,
+                total_bytes,
+                DownloadState::InProgress.as_str(),
+                started_at
+            ],
+            Self::map_download_entry,
+        )?;
+        Ok(entry)
+    }
+
+    /// Updates progress, total bytes, and state for an existing download record.
+    pub fn update_download_progress(
+        &self,
+        id: i64,
+        received_bytes: i64,
+        total_bytes: i64,
+        state: DownloadState,
+    ) -> Result<DownloadEntry, StorageError> {
+        let conn = self.lock_conn()?;
+        let entry = conn.query_row(
+            "UPDATE downloads
+             SET received_bytes = ?2, total_bytes = ?3, state = ?4
+             WHERE id = ?1
+             RETURNING id, url, filename, save_path, total_bytes, received_bytes, state, started_at",
+            params![id, received_bytes, total_bytes, state.as_str()],
+            Self::map_download_entry,
+        )?;
+        Ok(entry)
+    }
+
+    /// Lists download entries ordered newest first up to `limit`.
+    pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filename, save_path, total_bytes, received_bytes, state, started_at
+             FROM downloads
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], Self::map_download_entry)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Fetches a single download entry by `id`.
+    pub fn get_download(&self, id: i64) -> Result<Option<DownloadEntry>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filename, save_path, total_bytes, received_bytes, state, started_at
+             FROM downloads
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::map_download_entry)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Deletes all finished/interrupted/cancelled download records, keeping active ones.
+    pub fn clear_downloads(&self) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM downloads WHERE state != ?1",
+            params![DownloadState::InProgress.as_str()],
+        )?;
+        Ok(())
+    }
+
     /// Reads the current browser settings from the `settings` table.
     pub fn get_settings(&self) -> Result<BrowserSettings, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT key, value FROM settings WHERE key IN ('adblock_enabled', 'default_search_engine')",
+            "SELECT key, value FROM settings WHERE key IN (
+                'adblock_enabled',
+                'default_search_engine',
+                'filters_last_updated',
+                'filters_rule_count'
+            )",
         )?;
         let mut settings = BrowserSettings::default();
         let mut rows = stmt.query([])?;
@@ -278,6 +426,20 @@ impl Storage {
                 }
                 "default_search_engine" => {
                     settings.default_search_engine = SearchEngineId::from_str(&value)
+                        .map_err(|_| StorageError::InvalidSetting { key, value })?;
+                }
+                "filters_last_updated" => {
+                    let trimmed = value.trim();
+                    settings.filters_last_updated = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                "filters_rule_count" => {
+                    settings.filters_rule_count = value
+                        .trim()
+                        .parse::<usize>()
                         .map_err(|_| StorageError::InvalidSetting { key, value })?;
                 }
                 _ => {}
@@ -297,6 +459,16 @@ impl Storage {
         self.upsert_setting("default_search_engine", engine.as_str())
     }
 
+    /// Persists filter list metadata (`filters_last_updated` and `filters_rule_count`).
+    pub fn set_filter_metadata(
+        &self,
+        last_updated: Option<&str>,
+        rule_count: usize,
+    ) -> Result<(), StorageError> {
+        self.upsert_setting("filters_last_updated", last_updated.unwrap_or(""))?;
+        self.upsert_setting("filters_rule_count", &rule_count.to_string())
+    }
+
     fn upsert_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -305,6 +477,155 @@ impl Storage {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    fn map_extension_record(row: &Row<'_>) -> rusqlite::Result<ExtensionRecord> {
+        let kind_raw: String = row.get(4)?;
+        let kind = ExtensionKind::from_str(&kind_raw).unwrap_or(ExtensionKind::Mv3Unpacked);
+        let enabled_int: i64 = row.get(6)?;
+        let has_popup_int: i64 = row.get(7)?;
+        Ok(ExtensionRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            version: row.get(2)?,
+            description: row.get(3)?,
+            kind,
+            source_path: row.get(5)?,
+            enabled: enabled_int != 0,
+            has_popup: has_popup_int != 0,
+            installed_at: row.get(8)?,
+        })
+    }
+
+    /// Inserts or updates an extension record in SQLite and returns the stored row.
+    pub fn upsert_extension(&self, record: &ExtensionRecord) -> Result<ExtensionRecord, StorageError> {
+        let conn = self.lock_conn()?;
+        let installed_at = if record.installed_at > 0 {
+            record.installed_at
+        } else {
+            Self::now_unix_secs()
+        };
+        let stored = conn.query_row(
+            "INSERT INTO extensions (id, name, version, description, kind, source_path, enabled, has_popup, installed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                description = excluded.description,
+                kind = excluded.kind,
+                source_path = excluded.source_path,
+                enabled = excluded.enabled,
+                has_popup = excluded.has_popup
+             RETURNING id, name, version, description, kind, source_path, enabled, has_popup, installed_at",
+            params![
+                record.id,
+                record.name,
+                record.version,
+                record.description,
+                record.kind.as_str(),
+                record.source_path,
+                i64::from(record.enabled),
+                i64::from(record.has_popup),
+                installed_at,
+            ],
+            Self::map_extension_record,
+        )?;
+        Ok(stored)
+    }
+
+    /// Lists all installed extensions ordered newest first.
+    pub fn list_extensions(&self) -> Result<Vec<ExtensionRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, version, description, kind, source_path, enabled, has_popup, installed_at
+             FROM extensions
+             ORDER BY installed_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_extension_record)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Updates the enabled flag for an extension. Returns `true` if a row was updated.
+    pub fn set_extension_enabled(&self, id: &str, enabled: bool) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE extensions SET enabled = ?2 WHERE id = ?1",
+            params![id, i64::from(enabled)],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Removes an extension and its cascaded `extension_storage` rows.
+    pub fn remove_extension(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute("DELETE FROM extensions WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Reads keys from `extension_storage` for `extension_id`. If `keys` is `None`, returns all keys.
+    pub fn get_extension_storage(
+        &self,
+        extension_id: &str,
+        keys: Option<&[String]>,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut out = serde_json::Map::new();
+        match keys {
+            Some(filter_keys) => {
+                let mut stmt = conn.prepare(
+                    "SELECT value_json FROM extension_storage WHERE extension_id = ?1 AND key = ?2",
+                )?;
+                for key in filter_keys {
+                    let mut rows = stmt.query(params![extension_id, key])?;
+                    if let Some(row) = rows.next()? {
+                        let raw: String = row.get(0)?;
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            out.insert(key.clone(), val);
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT key, value_json FROM extension_storage WHERE extension_id = ?1",
+                )?;
+                let mut rows = stmt.query(params![extension_id])?;
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(0)?;
+                    let raw: String = row.get(1)?;
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        out.insert(key, val);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Upserts key-value pairs into `extension_storage` for `extension_id`.
+    pub fn set_extension_storage(
+        &self,
+        extension_id: &str,
+        items: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), StorageError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO extension_storage (extension_id, key, value_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(extension_id, key) DO UPDATE SET value_json = excluded.value_json",
+            )?;
+            for (key, value) in items {
+                let raw = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+                stmt.execute(params![extension_id, key, raw])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -369,12 +690,12 @@ mod tests {
         let table_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'table' AND name IN ('bookmarks', 'history', 'settings')",
+                 WHERE type = 'table' AND name IN ('bookmarks', 'history', 'downloads', 'settings')",
                 [],
                 |row| row.get(0),
             )
             .expect("query tables");
-        assert_eq!(table_count, 3);
+        assert_eq!(table_count, 4);
 
         let index_exists: bool = conn
             .query_row(
@@ -475,6 +796,8 @@ mod tests {
             BrowserSettings {
                 adblock_enabled: true,
                 default_search_engine: SearchEngineId::DuckDuckGo,
+                filters_last_updated: None,
+                filters_rule_count: 0,
             }
         );
 
@@ -489,6 +812,8 @@ mod tests {
             BrowserSettings {
                 adblock_enabled: false,
                 default_search_engine: SearchEngineId::Brave,
+                filters_last_updated: None,
+                filters_rule_count: 0,
             }
         );
     }
@@ -524,5 +849,130 @@ mod tests {
         let settings = reopened.get_settings().unwrap();
         assert!(!settings.adblock_enabled);
         assert_eq!(settings.default_search_engine, SearchEngineId::Google);
+    }
+
+    #[test]
+    fn downloads_crud_progress_and_clear_completed_only() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        assert!(storage.list_downloads(10).unwrap().is_empty());
+
+        let d1 = storage
+            .create_download(
+                "https://example.com/archive.zip",
+                "archive.zip",
+                "C:\\Users\\Test\\Downloads\\archive.zip",
+                1000,
+            )
+            .expect("create d1");
+        assert_eq!(d1.state, DownloadState::InProgress);
+        assert_eq!(d1.received_bytes, 0);
+        assert_eq!(d1.total_bytes, 1000);
+
+        let d1_prog = storage
+            .update_download_progress(d1.id, 500, 1000, DownloadState::InProgress)
+            .expect("update d1 progress");
+        assert_eq!(d1_prog.received_bytes, 500);
+
+        let d1_done = storage
+            .update_download_progress(d1.id, 1000, 1000, DownloadState::Completed)
+            .expect("complete d1");
+        assert_eq!(d1_done.state, DownloadState::Completed);
+
+        let d2 = storage
+            .create_download(
+                "https://example.com/active.iso",
+                "active.iso",
+                "C:\\Users\\Test\\Downloads\\active.iso",
+                2048,
+            )
+            .expect("create d2");
+
+        let fetched = storage.get_download(d1.id).unwrap().expect("get d1");
+        assert_eq!(fetched.filename, "archive.zip");
+        assert_eq!(fetched.state, DownloadState::Completed);
+        assert!(storage.get_download(99999).unwrap().is_none());
+
+        let list = storage.list_downloads(10).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, d2.id);
+        assert_eq!(list[1].id, d1.id);
+        assert!(storage.list_downloads(0).unwrap().is_empty());
+
+        // Clear removes non-in-progress entries, keeping active downloads.
+        storage.clear_downloads().unwrap();
+        let remaining = storage.list_downloads(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, d2.id);
+    }
+
+    #[test]
+    fn filter_metadata_persists_in_settings() {
+        let temp = TempDb::new("filter_metadata");
+        {
+            let storage = Storage::open(&temp.db_path).expect("open db");
+            let initial = storage.get_settings().expect("get initial settings");
+            assert_eq!(initial.filters_last_updated, None);
+            assert_eq!(initial.filters_rule_count, 0);
+
+            storage
+                .set_filter_metadata(Some("2026-11-29 12:00:00 UTC"), 75432)
+                .expect("set filter metadata");
+        }
+
+        let reopened = Storage::open(&temp.db_path).expect("reopen db");
+        let reloaded = reopened.get_settings().expect("get reloaded settings");
+        assert_eq!(
+            reloaded.filters_last_updated.as_deref(),
+            Some("2026-11-29 12:00:00 UTC")
+        );
+        assert_eq!(reloaded.filters_rule_count, 75432);
+    }
+
+    #[test]
+    fn extensions_and_extension_storage_crud() {
+        let temp = TempDb::new("extensions_crud");
+        let storage = Storage::open(&temp.db_path).expect("open db");
+
+        let rec = ExtensionRecord {
+            id: "mv3_abc".to_string(),
+            name: "Sample Ext".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Test ext".to_string(),
+            kind: ExtensionKind::Mv3Unpacked,
+            source_path: "C:\\ext\\sample".to_string(),
+            enabled: true,
+            has_popup: true,
+            installed_at: 0,
+        };
+        let stored = storage.upsert_extension(&rec).expect("upsert ext");
+        assert!(stored.installed_at > 0);
+        assert!(stored.enabled);
+
+        let list = storage.list_extensions().expect("list ext");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "mv3_abc");
+
+        assert!(storage.set_extension_enabled("mv3_abc", false).unwrap());
+        let list_after = storage.list_extensions().unwrap();
+        assert!(!list_after[0].enabled);
+
+        let mut items = serde_json::Map::new();
+        items.insert("theme".to_string(), serde_json::json!("dark"));
+        items.insert("count".to_string(), serde_json::json!(42));
+        storage.set_extension_storage("mv3_abc", &items).unwrap();
+
+        let all = storage.get_extension_storage("mv3_abc", None).unwrap();
+        assert_eq!(all.get("theme"), Some(&serde_json::json!("dark")));
+        assert_eq!(all.get("count"), Some(&serde_json::json!(42)));
+
+        let subset = storage
+            .get_extension_storage("mv3_abc", Some(&["count".to_string()]))
+            .unwrap();
+        assert_eq!(subset.len(), 1);
+        assert_eq!(subset.get("count"), Some(&serde_json::json!(42)));
+
+        assert!(storage.remove_extension("mv3_abc").unwrap());
+        assert!(storage.list_extensions().unwrap().is_empty());
+        assert!(storage.get_extension_storage("mv3_abc", None).unwrap().is_empty());
     }
 }

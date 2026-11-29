@@ -3,7 +3,7 @@
 use std::sync::{Arc, RwLock};
 
 use adblock_core::AdblockEngine;
-use tao::event_loop::EventLoopProxy;
+use tao::{event_loop::EventLoopProxy, window::WindowId};
 use wry::WebView;
 
 use crate::tab_manager::UserEvent;
@@ -103,6 +103,7 @@ pub fn map_resource_context(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'sta
 #[cfg(target_os = "windows")]
 pub fn attach_adblock_interceptor(
     webview: &WebView,
+    window_id: WindowId,
     tab_id: u64,
     tab_url: Arc<RwLock<String>>,
     adblock_engine: Arc<AdblockEngine>,
@@ -158,7 +159,7 @@ pub fn attach_adblock_interceptor(
                     w!("Content-Type: text/plain"),
                 )?;
                 args.SetResponse(&response)?;
-                let _ = proxy.send_event(UserEvent::AdBlocked { tab_id });
+                let _ = proxy.send_event(UserEvent::AdBlocked { window_id, tab_id });
             }
 
             Ok(())
@@ -176,6 +177,7 @@ pub fn attach_adblock_interceptor(
 #[cfg(not(target_os = "windows"))]
 pub fn attach_adblock_interceptor(
     _webview: &WebView,
+    _window_id: WindowId,
     _tab_id: u64,
     _tab_url: Arc<RwLock<String>>,
     _adblock_engine: Arc<AdblockEngine>,

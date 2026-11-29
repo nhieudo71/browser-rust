@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use storage::{Bookmark, HistoryEntry, SearchEngineId};
+use storage::{Bookmark, DownloadEntry, ExtensionRecord, HistoryEntry, SearchEngineId};
 use url::Url;
 
 /// Scope for toggling ad-blocking from the UI.
@@ -8,6 +8,59 @@ use url::Url;
 pub enum AdblockToggleScope {
     Global,
     Session,
+}
+
+/// Direction for stepping page zoom.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ZoomDirection {
+    In,
+    Out,
+    Reset,
+}
+
+/// Direction for stepping Find-in-Page matches.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FindDirection {
+    Next,
+    Prev,
+}
+
+/// Chrome-standard keyboard shortcut actions shared across Top Chrome and Content WebViews.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutActionId {
+    NewTab,
+    CloseTab,
+    ReopenClosedTab,
+    NextTab,
+    PrevTab,
+    SelectTab1,
+    SelectTab2,
+    SelectTab3,
+    SelectTab4,
+    SelectTab5,
+    SelectTab6,
+    SelectTab7,
+    SelectTab8,
+    SelectLastTab,
+    FocusOmnibox,
+    Back,
+    Forward,
+    Reload,
+    HardReload,
+    StopOrEscape,
+    BookmarkPage,
+    OpenHistory,
+    OpenDownloads,
+    FindInPage,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleFullscreen,
+    OpenDevTools,
+    NewIncognitoWindow,
 }
 
 /// Commands sent from the Top Chrome UI (`ui/chrome/app.js`) to the Rust core.
@@ -31,20 +84,63 @@ pub enum IpcCommand {
     GetHistory { query: Option<String>, limit: Option<u32> },
     ClearHistory,
     SetDrawerOpen { open: bool, panel_height: u32 },
+    ShortcutAction { action: ShortcutActionId },
+    ReopenClosedTab,
+    SetZoom { direction: ZoomDirection },
+    FindInPage { query: String, direction: FindDirection },
+    CloseFindBar,
+    PinTab { tab_id: u64 },
+    MuteTab { tab_id: u64 },
+    GetDownloads,
+    OpenDownloadFile { id: i64 },
+    OpenDownloadFolder { id: i64 },
+    CancelDownload { id: i64 },
+    ClearDownloads,
+    NewIncognitoWindow,
+    UpdateAdblockFilters,
+    LoadCustomFiltersFile { path: String },
+    InstallExtension { path: String },
+    ToggleExtension { id: String, enabled: bool },
+    RemoveExtension { id: String },
+    GetExtensions,
+}
+
+/// Restricted messages sent from Content WebViews to the Rust core.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", content = "payload")]
+pub enum ContentIpcMessage {
+    ContentShortcut { action: ShortcutActionId },
+    FindResult {
+        active_match: usize,
+        total_matches: usize,
+    },
+    ExtensionStorageGet {
+        request_id: String,
+        extension_id: String,
+        keys: Option<Vec<String>>,
+    },
+    ExtensionStorageSet {
+        request_id: String,
+        extension_id: String,
+        items: serde_json::Value,
+    },
 }
 
 /// Summary of an open tab included in `StateUpdate` events.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TabSummary {
     pub id: u64,
     pub title: String,
     pub url: String,
     pub is_loading: bool,
     pub blocked_count: u64,
+    pub zoom_factor: f64,
+    pub is_pinned: bool,
+    pub is_muted: bool,
 }
 
 /// Full browser UI state snapshot sent to the Top Chrome WebView.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BrowserStatePayload {
     pub tabs: Vec<TabSummary>,
     pub active_tab_id: u64,
@@ -58,16 +154,36 @@ pub struct BrowserStatePayload {
     pub global_blocked_count: u64,
     pub per_tab_blocked_count: u64,
     pub search_engine: SearchEngineId,
+    pub is_incognito: bool,
+    pub filters_last_updated: Option<String>,
+    pub filters_rule_count: usize,
 }
 
 /// Events pushed from the Rust core to the Top Chrome UI.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "payload")]
 pub enum IpcEvent {
     StateUpdate(BrowserStatePayload),
     BookmarksData { bookmarks: Vec<Bookmark> },
     HistoryData { entries: Vec<HistoryEntry> },
     ErrorToast { message: String },
+    FocusOmnibox,
+    OpenPanel { panel: String },
+    FindBarState {
+        open: bool,
+        query: String,
+        active_match: usize,
+        total_matches: usize,
+    },
+    DownloadsData { items: Vec<DownloadEntry> },
+    DownloadProgress { item: DownloadEntry },
+    FilterUpdateStatus {
+        updating: bool,
+        rule_count: usize,
+        last_updated: Option<String>,
+        message: Option<String>,
+    },
+    ExtensionsData { items: Vec<ExtensionRecord> },
 }
 
 /// Normalizes omnibox input into a navigable URL, falling back to the configured
@@ -194,6 +310,68 @@ mod tests {
                     panel_height: 360,
                 },
             ),
+            (
+                r#"{"type":"ShortcutAction","payload":{"action":"new_tab"}}"#,
+                IpcCommand::ShortcutAction {
+                    action: ShortcutActionId::NewTab,
+                },
+            ),
+            (r#"{"type":"ReopenClosedTab"}"#, IpcCommand::ReopenClosedTab),
+            (
+                r#"{"type":"SetZoom","payload":{"direction":"in"}}"#,
+                IpcCommand::SetZoom {
+                    direction: ZoomDirection::In,
+                },
+            ),
+            (
+                r#"{"type":"SetZoom","payload":{"direction":"out"}}"#,
+                IpcCommand::SetZoom {
+                    direction: ZoomDirection::Out,
+                },
+            ),
+            (
+                r#"{"type":"SetZoom","payload":{"direction":"reset"}}"#,
+                IpcCommand::SetZoom {
+                    direction: ZoomDirection::Reset,
+                },
+            ),
+            (
+                r#"{"type":"FindInPage","payload":{"query":"rust","direction":"next"}}"#,
+                IpcCommand::FindInPage {
+                    query: "rust".to_string(),
+                    direction: FindDirection::Next,
+                },
+            ),
+            (
+                r#"{"type":"FindInPage","payload":{"query":"rust","direction":"prev"}}"#,
+                IpcCommand::FindInPage {
+                    query: "rust".to_string(),
+                    direction: FindDirection::Prev,
+                },
+            ),
+            (r#"{"type":"CloseFindBar"}"#, IpcCommand::CloseFindBar),
+            (
+                r#"{"type":"PinTab","payload":{"tab_id":3}}"#,
+                IpcCommand::PinTab { tab_id: 3 },
+            ),
+            (
+                r#"{"type":"MuteTab","payload":{"tab_id":4}}"#,
+                IpcCommand::MuteTab { tab_id: 4 },
+            ),
+            (
+                r#"{"type":"NewIncognitoWindow"}"#,
+                IpcCommand::NewIncognitoWindow,
+            ),
+            (
+                r#"{"type":"UpdateAdblockFilters"}"#,
+                IpcCommand::UpdateAdblockFilters,
+            ),
+            (
+                r#"{"type":"LoadCustomFiltersFile","payload":{"path":"C:\\filters\\custom.txt"}}"#,
+                IpcCommand::LoadCustomFiltersFile {
+                    path: "C:\\filters\\custom.txt".to_string(),
+                },
+            ),
         ];
 
         for (raw_json, expected) in cases {
@@ -217,6 +395,9 @@ mod tests {
                 url: "https://example.com/".to_string(),
                 is_loading: false,
                 blocked_count: 3,
+                zoom_factor: 1.25,
+                is_pinned: true,
+                is_muted: false,
             }],
             active_tab_id: 1,
             current_url: "https://example.com/".to_string(),
@@ -229,6 +410,9 @@ mod tests {
             global_blocked_count: 10,
             per_tab_blocked_count: 3,
             search_engine: SearchEngineId::DuckDuckGo,
+            is_incognito: true,
+            filters_last_updated: Some("2026-11-29 12:00:00 UTC".to_string()),
+            filters_rule_count: 75_000,
         });
 
         let bookmarks_event = IpcEvent::BookmarksData {
@@ -253,11 +437,216 @@ mod tests {
             message: "Navigation failed".to_string(),
         };
 
-        for event in [state_event, bookmarks_event, history_event, toast_event] {
+        let focus_event = IpcEvent::FocusOmnibox;
+        let panel_event = IpcEvent::OpenPanel {
+            panel: "history".to_string(),
+        };
+        let find_event = IpcEvent::FindBarState {
+            open: true,
+            query: "rust".to_string(),
+            active_match: 2,
+            total_matches: 5,
+        };
+        let download_item = DownloadEntry {
+            id: 1,
+            url: "https://example.com/file.zip".to_string(),
+            filename: "file.zip".to_string(),
+            save_path: "C:\\Downloads\\file.zip".to_string(),
+            total_bytes: 1024,
+            received_bytes: 512,
+            state: storage::DownloadState::InProgress,
+            started_at: "1700000200".to_string(),
+        };
+        let downloads_event = IpcEvent::DownloadsData {
+            items: vec![download_item.clone()],
+        };
+        let download_progress_event = IpcEvent::DownloadProgress {
+            item: download_item,
+        };
+        let filter_status_event = IpcEvent::FilterUpdateStatus {
+            updating: false,
+            rule_count: 75_000,
+            last_updated: Some("2026-11-29 12:00:00 UTC".to_string()),
+            message: Some("Updated EasyList & EasyPrivacy".to_string()),
+        };
+
+        for event in [
+            state_event,
+            bookmarks_event,
+            history_event,
+            toast_event,
+            focus_event,
+            panel_event,
+            find_event,
+            downloads_event,
+            download_progress_event,
+            filter_status_event,
+        ] {
             let json = serde_json::to_string(&event).expect("serialize event");
             let decoded: IpcEvent = serde_json::from_str(&json).expect("deserialize event");
             assert_eq!(decoded, event);
         }
+
+        let download_cmds = [
+            (r#"{"type":"GetDownloads"}"#, IpcCommand::GetDownloads),
+            (
+                r#"{"type":"OpenDownloadFile","payload":{"id":5}}"#,
+                IpcCommand::OpenDownloadFile { id: 5 },
+            ),
+            (
+                r#"{"type":"OpenDownloadFolder","payload":{"id":5}}"#,
+                IpcCommand::OpenDownloadFolder { id: 5 },
+            ),
+            (
+                r#"{"type":"CancelDownload","payload":{"id":5}}"#,
+                IpcCommand::CancelDownload { id: 5 },
+            ),
+            (r#"{"type":"ClearDownloads"}"#, IpcCommand::ClearDownloads),
+        ];
+        for (raw, expected) in download_cmds {
+            let decoded: IpcCommand = serde_json::from_str(raw).expect("deserialize download cmd");
+            assert_eq!(decoded, expected);
+            let encoded = serde_json::to_string(&decoded).expect("serialize download cmd");
+            assert_eq!(encoded, raw);
+        }
+    }
+
+    #[test]
+    fn shortcut_action_and_content_ipc_round_trip() {
+        let actions = [
+            ("new_tab", ShortcutActionId::NewTab),
+            ("close_tab", ShortcutActionId::CloseTab),
+            ("reopen_closed_tab", ShortcutActionId::ReopenClosedTab),
+            ("next_tab", ShortcutActionId::NextTab),
+            ("prev_tab", ShortcutActionId::PrevTab),
+            ("select_tab1", ShortcutActionId::SelectTab1),
+            ("select_tab2", ShortcutActionId::SelectTab2),
+            ("select_tab3", ShortcutActionId::SelectTab3),
+            ("select_tab4", ShortcutActionId::SelectTab4),
+            ("select_tab5", ShortcutActionId::SelectTab5),
+            ("select_tab6", ShortcutActionId::SelectTab6),
+            ("select_tab7", ShortcutActionId::SelectTab7),
+            ("select_tab8", ShortcutActionId::SelectTab8),
+            ("select_last_tab", ShortcutActionId::SelectLastTab),
+            ("focus_omnibox", ShortcutActionId::FocusOmnibox),
+            ("back", ShortcutActionId::Back),
+            ("forward", ShortcutActionId::Forward),
+            ("reload", ShortcutActionId::Reload),
+            ("hard_reload", ShortcutActionId::HardReload),
+            ("stop_or_escape", ShortcutActionId::StopOrEscape),
+            ("bookmark_page", ShortcutActionId::BookmarkPage),
+            ("open_history", ShortcutActionId::OpenHistory),
+            ("open_downloads", ShortcutActionId::OpenDownloads),
+            ("find_in_page", ShortcutActionId::FindInPage),
+            ("zoom_in", ShortcutActionId::ZoomIn),
+            ("zoom_out", ShortcutActionId::ZoomOut),
+            ("zoom_reset", ShortcutActionId::ZoomReset),
+            ("toggle_fullscreen", ShortcutActionId::ToggleFullscreen),
+            ("open_dev_tools", ShortcutActionId::OpenDevTools),
+            ("new_incognito_window", ShortcutActionId::NewIncognitoWindow),
+        ];
+
+        for (wire, action) in actions {
+            let raw = format!(r#"{{"type":"ContentShortcut","payload":{{"action":"{wire}"}}}}"#);
+            let parsed: ContentIpcMessage = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed, ContentIpcMessage::ContentShortcut { action });
+
+            let reserialized = serde_json::to_string(&parsed).expect("serialize content msg");
+            assert_eq!(reserialized, raw);
+        }
+
+        let find_raw = r#"{"type":"FindResult","payload":{"active_match":2,"total_matches":7}}"#;
+        let find_parsed: ContentIpcMessage =
+            serde_json::from_str(find_raw).expect("parse FindResult");
+        assert_eq!(
+            find_parsed,
+            ContentIpcMessage::FindResult {
+                active_match: 2,
+                total_matches: 7,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&find_parsed).expect("serialize FindResult"),
+            find_raw
+        );
+
+        let ext_get_raw = r#"{"type":"ExtensionStorageGet","payload":{"request_id":"req_1","extension_id":"mv3_abc","keys":["theme"]}}"#;
+        let ext_get_parsed: ContentIpcMessage =
+            serde_json::from_str(ext_get_raw).expect("parse ExtensionStorageGet");
+        assert_eq!(
+            ext_get_parsed,
+            ContentIpcMessage::ExtensionStorageGet {
+                request_id: "req_1".to_string(),
+                extension_id: "mv3_abc".to_string(),
+                keys: Some(vec!["theme".to_string()]),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&ext_get_parsed).expect("serialize ExtensionStorageGet"),
+            ext_get_raw
+        );
+
+        let ext_set_raw = r#"{"type":"ExtensionStorageSet","payload":{"request_id":"req_2","extension_id":"mv3_abc","items":{"count":1}}}"#;
+        let ext_set_parsed: ContentIpcMessage =
+            serde_json::from_str(ext_set_raw).expect("parse ExtensionStorageSet");
+        assert_eq!(
+            ext_set_parsed,
+            ContentIpcMessage::ExtensionStorageSet {
+                request_id: "req_2".to_string(),
+                extension_id: "mv3_abc".to_string(),
+                items: serde_json::json!({ "count": 1 }),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&ext_set_parsed).expect("serialize ExtensionStorageSet"),
+            ext_set_raw
+        );
+
+        for (raw, expected) in [
+            (
+                r#"{"type":"InstallExtension","payload":{"path":"C:\\ext\\demo"}}"#,
+                IpcCommand::InstallExtension {
+                    path: "C:\\ext\\demo".to_string(),
+                },
+            ),
+            (
+                r#"{"type":"ToggleExtension","payload":{"id":"mv3_abc","enabled":false}}"#,
+                IpcCommand::ToggleExtension {
+                    id: "mv3_abc".to_string(),
+                    enabled: false,
+                },
+            ),
+            (
+                r#"{"type":"RemoveExtension","payload":{"id":"mv3_abc"}}"#,
+                IpcCommand::RemoveExtension {
+                    id: "mv3_abc".to_string(),
+                },
+            ),
+            (r#"{"type":"GetExtensions"}"#, IpcCommand::GetExtensions),
+        ] {
+            let parsed: IpcCommand = serde_json::from_str(raw).expect("parse ext IpcCommand");
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), raw);
+        }
+
+        let ext_event = IpcEvent::ExtensionsData {
+            items: vec![ExtensionRecord {
+                id: "mv3_abc".to_string(),
+                name: "Demo".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Desc".to_string(),
+                kind: storage::ExtensionKind::Mv3Unpacked,
+                source_path: "C:\\ext\\demo".to_string(),
+                enabled: true,
+                has_popup: false,
+                installed_at: 1700000000,
+            }],
+        };
+        let ext_event_json = serde_json::to_string(&ext_event).expect("serialize ExtensionsData");
+        let ext_event_back: IpcEvent =
+            serde_json::from_str(&ext_event_json).expect("deserialize ExtensionsData");
+        assert_eq!(ext_event_back, ext_event);
     }
 
     #[test]

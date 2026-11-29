@@ -5,9 +5,9 @@
 //! rules or custom filter lists.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use adblock::Engine;
 use adblock::lists::{FilterFormat, FilterSet, ParseOptions};
@@ -47,10 +47,29 @@ impl NetworkFilterResult {
     }
 }
 
+/// Counts non-empty, non-comment filter lines in a filter list.
+pub fn count_filter_rules(list_text: &str) -> usize {
+    list_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('!') && !line.starts_with('['))
+        .count()
+}
+
+/// Returns the default filter lists directory (`%LOCALAPPDATA%\BrowserRust\filters`,
+/// falling back to `./filters` if `LOCALAPPDATA` is unset).
+pub fn default_filters_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("BrowserRust").join("filters"),
+        _ => PathBuf::from("filters"),
+    }
+}
+
 /// Thread-safe network and cosmetic ad-blocking engine.
 pub struct AdblockEngine {
     engine: RwLock<Engine>,
     enabled: AtomicBool,
+    rule_count: AtomicUsize,
 }
 
 impl Default for AdblockEngine {
@@ -67,6 +86,7 @@ impl AdblockEngine {
 
     /// Creates a new [`AdblockEngine`] from a raw filter list string in standard Adblock syntax.
     pub fn from_filter_list(list_text: &str) -> Self {
+        let count = count_filter_rules(list_text);
         let mut filter_set = FilterSet::new(true);
         filter_set.add_filter_list(list_text.to_owned(), ParseOptions::default());
         let engine = Engine::new_with_filter_set(filter_set);
@@ -74,13 +94,15 @@ impl AdblockEngine {
         Self {
             engine: RwLock::new(engine),
             enabled: AtomicBool::new(true),
+            rule_count: AtomicUsize::new(count),
         }
     }
 
     /// Creates a new [`AdblockEngine`] from an explicit slice of filter rule strings.
     pub fn from_rules(rules: &[&str]) -> Self {
-        let mut filter_set = FilterSet::new(true);
         let list_text = rules.join("\n");
+        let count = count_filter_rules(&list_text);
+        let mut filter_set = FilterSet::new(true);
         filter_set.add_filter_list(
             list_text,
             ParseOptions {
@@ -93,6 +115,7 @@ impl AdblockEngine {
         Self {
             engine: RwLock::new(engine),
             enabled: AtomicBool::new(true),
+            rule_count: AtomicUsize::new(count),
         }
     }
 
@@ -100,6 +123,68 @@ impl AdblockEngine {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, AdblockError> {
         let contents = fs::read_to_string(path)?;
         Ok(Self::from_filter_list(&contents))
+    }
+
+    /// Returns the number of active filter rules loaded in the engine.
+    pub fn rule_count(&self) -> usize {
+        self.rule_count.load(Ordering::Relaxed)
+    }
+
+    /// Hot-swaps the underlying [`Engine`] with rules parsed from `lists`, returning the new rule count.
+    pub fn reload_from_strings(&self, lists: &[String]) -> usize {
+        let mut filter_set = FilterSet::new(true);
+        let mut count = 0usize;
+        for list in lists {
+            count += count_filter_rules(list);
+            filter_set.add_filter_list(list.clone(), ParseOptions::default());
+        }
+        let new_engine = Engine::new_with_filter_set(filter_set);
+        let mut guard = self
+            .engine
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = new_engine;
+        self.rule_count.store(count, Ordering::Relaxed);
+        count
+    }
+
+    /// Loads `easylist.txt`, `easyprivacy.txt`, and `custom.txt` from `dir` if present,
+    /// falling back to the bundled default filter list if none exist, and hot-swaps the engine.
+    pub fn reload_from_dir_or_default(&self, dir: &Path) -> usize {
+        let mut lists = Vec::new();
+        for name in ["easylist.txt", "easyprivacy.txt", "custom.txt"] {
+            let path = dir.join(name);
+            if let Ok(contents) = fs::read_to_string(&path)
+                && !contents.trim().is_empty()
+            {
+                lists.push(contents);
+            }
+        }
+        if lists.is_empty() {
+            lists.push(DEFAULT_FILTERS.to_string());
+        }
+        self.reload_from_strings(&lists)
+    }
+
+    /// Reads a custom filter file from `path`, copies it to `default_filters_dir()/custom.txt`,
+    /// and hot-swaps the engine so the custom rules are active alongside any downloaded lists.
+    pub fn load_custom_filter_file(&self, path: &Path) -> Result<usize, AdblockError> {
+        self.load_custom_filter_file_into_dir(path, &default_filters_dir())
+    }
+
+    /// Reads a custom filter file from `path`, writes it to `dir/custom.txt`, and reloads from `dir`.
+    pub fn load_custom_filter_file_into_dir(
+        &self,
+        path: &Path,
+        dir: &Path,
+    ) -> Result<usize, AdblockError> {
+        let contents = fs::read_to_string(path)?;
+        fs::create_dir_all(dir)?;
+        let dest = dir.join("custom.txt");
+        if path != dest {
+            fs::write(&dest, &contents)?;
+        }
+        Ok(self.reload_from_dir_or_default(dir))
     }
 
     /// Enables or disables ad-blocking at runtime.
@@ -407,5 +492,82 @@ mod tests {
         let res = engine.check_network_request("not a valid url", "also invalid", "other");
         assert!(!res.matched);
         assert!(engine.cosmetic_css_for_url("not a valid url").is_none());
+    }
+
+    #[test]
+    fn rule_count_and_hot_swap_reload_from_strings() {
+        let engine = AdblockEngine::from_rules(&["! comment", "||initial.example^"]);
+        assert_eq!(engine.rule_count(), 1);
+        assert!(
+            engine
+                .check_network_request("https://initial.example/a.js", "https://site.test/", "script")
+                .matched
+        );
+        assert!(
+            !engine
+                .check_network_request("https://swapped.example/a.js", "https://site.test/", "script")
+                .matched
+        );
+
+        let new_count = engine.reload_from_strings(&[
+            "! header\n[Adblock Plus 2.0]\n||swapped.example^\n".to_string(),
+            "||second-list.example^\n".to_string(),
+        ]);
+        assert_eq!(new_count, 2);
+        assert_eq!(engine.rule_count(), 2);
+        assert!(
+            !engine
+                .check_network_request("https://initial.example/a.js", "https://site.test/", "script")
+                .matched
+        );
+        assert!(
+            engine
+                .check_network_request("https://swapped.example/a.js", "https://site.test/", "script")
+                .matched
+        );
+        assert!(
+            engine
+                .check_network_request(
+                    "https://second-list.example/b.js",
+                    "https://site.test/",
+                    "script"
+                )
+                .matched
+        );
+    }
+
+    #[test]
+    fn reload_from_dir_or_default_and_custom_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "browserrust_adblock_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp filters dir");
+
+        let engine = AdblockEngine::from_rules(&["||only-temp.example^"]);
+        // Empty dir falls back to bundled DEFAULT_FILTERS.
+        let fallback_count = engine.reload_from_dir_or_default(&dir);
+        assert!(fallback_count > 10);
+        assert_eq!(engine.rule_count(), fallback_count);
+
+        // Load a custom filter file into dir.
+        let src_custom = dir.join("user_input.txt");
+        fs::write(&src_custom, "||custom-ad.example^\n").expect("write custom file");
+        let custom_count = engine
+            .load_custom_filter_file_into_dir(&src_custom, &dir)
+            .expect("load custom file");
+        assert_eq!(custom_count, 1);
+        assert!(
+            engine
+                .check_network_request(
+                    "https://custom-ad.example/ad.js",
+                    "https://site.test/",
+                    "script"
+                )
+                .matched
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
