@@ -91,18 +91,49 @@ fn resolve_relative_asset(base_dir: &Path, rel: &str) -> Result<PathBuf, Extensi
             )));
         }
     }
-    Ok(base_dir.join(rel_path))
+    let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
+        ExtensionError::InvalidManifest(format!(
+            "failed to canonicalize extension directory {}: {e}",
+            base_dir.display()
+        ))
+    })?;
+    let canon_target = std::fs::canonicalize(base_dir.join(rel_path)).map_err(|e| {
+        ExtensionError::InvalidManifest(format!("failed to resolve asset `{rel}`: {e}"))
+    })?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(ExtensionError::InvalidManifest(format!(
+            "asset path escapes extension directory: {rel}"
+        )));
+    }
+    Ok(canon_target)
 }
 
 /// Reads and parses `manifest.json` from an unpacked MV3 extension directory,
 /// loading all referenced `js` and `css` files.
 pub fn parse_mv3_dir(dir: &Path) -> Result<ParsedMv3Manifest, ExtensionError> {
+    let canon_base = std::fs::canonicalize(dir).map_err(|e| {
+        ExtensionError::InvalidManifest(format!(
+            "failed to canonicalize extension directory {}: {e}",
+            dir.display()
+        ))
+    })?;
     let manifest_path = dir.join("manifest.json");
     if !manifest_path.is_file() {
         return Err(ExtensionError::InvalidManifest(format!(
             "manifest.json not found in {}",
             dir.display()
         )));
+    }
+    let canon_manifest = std::fs::canonicalize(&manifest_path).map_err(|e| {
+        ExtensionError::InvalidManifest(format!(
+            "failed to canonicalize manifest.json in {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if !canon_manifest.starts_with(&canon_base) {
+        return Err(ExtensionError::InvalidManifest(
+            "manifest.json escapes extension directory".to_string(),
+        ));
     }
 
     let raw_json = std::fs::read_to_string(&manifest_path)?;
@@ -220,7 +251,10 @@ mod tests {
         assert_eq!(parsed.name, "Dark Reader Lite");
         assert_eq!(parsed.version, "1.2.3");
         assert_eq!(parsed.description, "Simple dark theme");
-        assert_eq!(parsed.popup_path, Some(dir.join("popup.html")));
+        assert_eq!(
+            parsed.popup_path,
+            Some(std::fs::canonicalize(dir.join("popup.html")).unwrap())
+        );
         assert_eq!(parsed.content_scripts.len(), 1);
         assert_eq!(parsed.content_scripts[0].run_at, RunAt::DocumentEnd);
         assert_eq!(
@@ -246,5 +280,56 @@ mod tests {
         let err = parse_mv3_dir(&dir).unwrap_err();
         assert!(err.to_string().contains("manifest_version"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_parent_traversal_and_absolute_asset_paths() {
+        let dir = temp_ext_dir("traversal");
+        std::fs::write(dir.join("ok.js"), "console.log('ok');").unwrap();
+
+        let err_parent = resolve_relative_asset(&dir, "../secret.js").unwrap_err();
+        assert!(err_parent.to_string().contains("escapes"));
+
+        let err_nested_parent = resolve_relative_asset(&dir, "sub/../../secret.js").unwrap_err();
+        assert!(err_nested_parent.to_string().contains("escapes"));
+
+        #[cfg(windows)]
+        let abs_path = "C:\\Windows\\win.ini";
+        #[cfg(not(windows))]
+        let abs_path = "/etc/passwd";
+        let err_abs = resolve_relative_asset(&dir, abs_path).unwrap_err();
+        assert!(err_abs.to_string().contains("relative"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_canonical_containment_for_assets() {
+        let dir = temp_ext_dir("canon");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("content.js"), "console.log('nested');").unwrap();
+
+        let resolved = resolve_relative_asset(&dir, "sub/content.js").unwrap();
+        let canon_base = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(&canon_base));
+
+        // If symlink creation is permitted on this host, verify symlink escape is rejected.
+        let outside_dir = temp_ext_dir("canon_outside");
+        let outside_file = outside_dir.join("outside.js");
+        std::fs::write(&outside_file, "console.log('outside');").unwrap();
+        let link_path = dir.join("escape.js");
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&outside_file, &link_path);
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&outside_file, &link_path);
+
+        if symlink_res.is_ok() {
+            let err = resolve_relative_asset(&dir, "escape.js").unwrap_err();
+            assert!(err.to_string().contains("escapes"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

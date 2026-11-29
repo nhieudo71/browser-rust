@@ -17,7 +17,9 @@ use windows_core::Interface;
 use wry::WebViewExtWindows;
 
 use crate::adblock_interceptor::{attach_adblock_interceptor, build_cosmetic_injection_script};
-use crate::ipc::{ContentIpcMessage, FindDirection, IpcCommand, TabSummary, ZoomDirection};
+use crate::ipc::{
+    ContentIpcMessage, FindDirection, IpcCommand, ShortcutActionId, TabSummary, ZoomDirection,
+};
 
 pub const DEFAULT_NEW_TAB_URL: &str = "about:blank";
 pub const CHROME_HEIGHT: f64 = 76.0;
@@ -193,73 +195,152 @@ pub const CONTENT_FIND_IN_PAGE_INIT_JS: &str = r#"(() => {
   };
 })();"#;
 
-/// Initialization script injected into every Content WebView to intercept Chrome-standard
-/// keyboard shortcuts (Layer 2) and forward them via `ContentIpcMessage::ContentShortcut`.
-pub const CONTENT_SHORTCUT_INIT_JS: &str = r#"(() => {
-  if (window.__browserRustShortcutsInit) return;
-  window.__browserRustShortcutsInit = true;
+/// Returns `true` only for `about:blank` and `http:` / `https:` URLs.
+pub fn is_allowed_navigation_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => matches!(parsed.scheme(), "http" | "https"),
+        Err(_) => false,
+    }
+}
 
-  function resolveShortcut(e) {
-    const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
-    const alt = e.altKey && !e.ctrlKey && !e.metaKey;
-    const shift = e.shiftKey;
-    const key = (e.key || '').toLowerCase();
+/// Maps a native Windows virtual-key code and modifier state to a browser `ShortcutActionId`.
+pub fn map_accelerator_key_to_shortcut(
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<ShortcutActionId> {
+    const VK_TAB: u32 = 0x09;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_LEFT: u32 = 0x25;
+    const VK_RIGHT: u32 = 0x27;
+    const VK_NUMPAD0: u32 = 0x60;
+    const VK_ADD: u32 = 0x6B;
+    const VK_SUBTRACT: u32 = 0x6D;
+    const VK_F4: u32 = 0x73;
+    const VK_F5: u32 = 0x74;
+    const VK_F11: u32 = 0x7A;
+    const VK_F12: u32 = 0x7B;
+    const VK_OEM_PLUS: u32 = 0xBB;
+    const VK_OEM_MINUS: u32 = 0xBD;
 
-    if (e.key === 'F5' && !ctrl && !alt && !shift) return 'reload';
-    if (e.key === 'F5' && ctrl && !shift) return 'hard_reload';
-    if (e.key === 'F11' && !ctrl && !alt && !shift) return 'toggle_fullscreen';
-    if (e.key === 'F12' && !ctrl && !alt && !shift) return 'open_dev_tools';
-    if (e.key === 'Escape' && !ctrl && !alt && !shift) return 'stop_or_escape';
-
-    if (alt && !shift) {
-      if (e.key === 'ArrowLeft') return 'back';
-      if (e.key === 'ArrowRight') return 'forward';
-      if (key === 'd') return 'focus_omnibox';
+    if !ctrl && !alt && !shift {
+        return match vk {
+            VK_F5 => Some(ShortcutActionId::Reload),
+            VK_F11 => Some(ShortcutActionId::ToggleFullscreen),
+            VK_F12 => Some(ShortcutActionId::OpenDevTools),
+            VK_ESCAPE => Some(ShortcutActionId::StopOrEscape),
+            _ => None,
+        };
     }
 
-    if (ctrl && !shift) {
-      if (key === 't') return 'new_tab';
-      if (key === 'w' || e.key === 'F4') return 'close_tab';
-      if (e.key === 'Tab') return 'next_tab';
-      if (key === 'l') return 'focus_omnibox';
-      if (key === 'r') return 'reload';
-      if (key === 'd') return 'bookmark_page';
-      if (key === 'h') return 'open_history';
-      if (key === 'j') return 'open_downloads';
-      if (key === 'f') return 'find_in_page';
-      if (key === '=' || key === '+' || e.code === 'NumpadAdd') return 'zoom_in';
-      if (key === '-' || e.code === 'NumpadSubtract') return 'zoom_out';
-      if (key === '0' || e.code === 'Numpad0') return 'zoom_reset';
-      if (key >= '1' && key <= '8') return 'select_tab' + key;
-      if (key === '9') return 'select_last_tab';
+    if ctrl && !alt && !shift {
+        return match vk {
+            VK_F5 => Some(ShortcutActionId::HardReload),
+            0x54 => Some(ShortcutActionId::NewTab),          // T
+            0x57 | VK_F4 => Some(ShortcutActionId::CloseTab), // W / F4
+            VK_TAB => Some(ShortcutActionId::NextTab),
+            0x4C => Some(ShortcutActionId::FocusOmnibox),     // L
+            0x52 => Some(ShortcutActionId::Reload),           // R
+            0x44 => Some(ShortcutActionId::BookmarkPage),     // D
+            0x48 => Some(ShortcutActionId::OpenHistory),      // H
+            0x4A => Some(ShortcutActionId::OpenDownloads),    // J
+            0x46 => Some(ShortcutActionId::FindInPage),       // F
+            VK_OEM_PLUS | VK_ADD => Some(ShortcutActionId::ZoomIn),
+            VK_OEM_MINUS | VK_SUBTRACT => Some(ShortcutActionId::ZoomOut),
+            0x30 | VK_NUMPAD0 => Some(ShortcutActionId::ZoomReset), // 0
+            0x31 => Some(ShortcutActionId::SelectTab1),
+            0x32 => Some(ShortcutActionId::SelectTab2),
+            0x33 => Some(ShortcutActionId::SelectTab3),
+            0x34 => Some(ShortcutActionId::SelectTab4),
+            0x35 => Some(ShortcutActionId::SelectTab5),
+            0x36 => Some(ShortcutActionId::SelectTab6),
+            0x37 => Some(ShortcutActionId::SelectTab7),
+            0x38 => Some(ShortcutActionId::SelectTab8),
+            0x39 => Some(ShortcutActionId::SelectLastTab),
+            _ => None,
+        };
     }
 
-    if (ctrl && shift) {
-      if (key === 't') return 'reopen_closed_tab';
-      if (e.key === 'Tab') return 'prev_tab';
-      if (key === 'r') return 'hard_reload';
-      if (key === 'i') return 'open_dev_tools';
-      if (key === 'n') return 'new_incognito_window';
+    if ctrl && shift && !alt {
+        return match vk {
+            0x54 => Some(ShortcutActionId::ReopenClosedTab),   // T
+            VK_TAB => Some(ShortcutActionId::PrevTab),
+            0x52 => Some(ShortcutActionId::HardReload),        // R
+            0x49 => Some(ShortcutActionId::OpenDevTools),      // I
+            0x4E => Some(ShortcutActionId::NewIncognitoWindow), // N
+            VK_OEM_PLUS => Some(ShortcutActionId::ZoomIn),
+            _ => None,
+        };
     }
 
-    return null;
-  }
+    if alt && !ctrl && !shift {
+        return match vk {
+            VK_LEFT => Some(ShortcutActionId::Back),
+            VK_RIGHT => Some(ShortcutActionId::Forward),
+            0x44 => Some(ShortcutActionId::FocusOmnibox), // D
+            _ => None,
+        };
+    }
 
-  window.addEventListener('keydown', (e) => {
-    const action = resolveShortcut(e);
-    if (!action) return;
-    if (action !== 'stop_or_escape') {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (window.ipc && typeof window.ipc.postMessage === 'function') {
-      window.ipc.postMessage(JSON.stringify({
-        type: 'ContentShortcut',
-        payload: { action }
-      }));
-    }
-  }, true);
-})();"#;
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn attach_accelerator_key_handler(
+    webview: &WebView,
+    window_id: WindowId,
+    proxy: EventLoopProxy<UserEvent>,
+) -> wry::Result<()> {
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        },
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+
+    let controller = webview.controller();
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_ctrl, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        unsafe { args.KeyEventKind(&mut kind)? };
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
+            return Ok(());
+        }
+
+        let mut vk = 0u32;
+        unsafe { args.VirtualKey(&mut vk)? };
+
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+
+        if let Some(action) = map_accelerator_key_to_shortcut(vk, ctrl, shift, alt) {
+            if action != ShortcutActionId::StopOrEscape {
+                unsafe { args.SetHandled(true)? };
+            }
+            let _ = proxy.send_event(UserEvent::ShortcutAction { window_id, action });
+        }
+        Ok(())
+    }));
+
+    let mut token = 0i64;
+    unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }
+        .map_err(|e| wry::Error::from(windows::core::Error::from(e)))?;
+    Ok(())
+}
 
 /// Events dispatched to the `tao` main event loop from WebView callbacks.
 #[derive(Debug)]
@@ -267,6 +348,10 @@ pub enum UserEvent {
     IpcCommand {
         window_id: WindowId,
         cmd: IpcCommand,
+    },
+    ShortcutAction {
+        window_id: WindowId,
+        action: ShortcutActionId,
     },
     ContentIpc {
         window_id: WindowId,
@@ -598,7 +683,6 @@ impl TabManager {
             .with_url(&target_url)
             .with_bounds(bounds)
             .with_visible(true)
-            .with_initialization_script(CONTENT_SHORTCUT_INIT_JS)
             .with_initialization_script(CONTENT_FIND_IN_PAGE_INIT_JS)
             .with_ipc_handler(move |request| {
                 if let Ok(msg) = serde_json::from_str::<ContentIpcMessage>(request.body()) {
@@ -633,12 +717,16 @@ impl TabManager {
                 });
             })
             .with_navigation_handler(move |nav_url| {
-                let _ = proxy_nav.send_event(UserEvent::NavigationRequested {
-                    window_id,
-                    tab_id,
-                    url: nav_url,
-                });
-                true
+                if is_allowed_navigation_url(&nav_url) {
+                    let _ = proxy_nav.send_event(UserEvent::NavigationRequested {
+                        window_id,
+                        tab_id,
+                        url: nav_url,
+                    });
+                    true
+                } else {
+                    false
+                }
             });
 
         if self.is_incognito {
@@ -663,6 +751,11 @@ impl TabManager {
             crate::download_manager::attach_download_handler(&webview, window_id, self.proxy.clone())
         {
             eprintln!("Warning: failed to attach download handler for tab {tab_id}: {err}");
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Err(err) = attach_accelerator_key_handler(&webview, window_id, self.proxy.clone()) {
+            eprintln!("Warning: failed to attach accelerator key handler for tab {tab_id}: {err}");
         }
 
         let tab = Tab {
@@ -1060,19 +1153,23 @@ impl TabManager {
         &self,
         tab_id: u64,
         request_id: &str,
-        result_json: &str,
+        result: &serde_json::Value,
     ) {
         let Some(tab) = self.tabs.get(&tab_id) else {
             return;
         };
         let req_id_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
+        let result_json = serde_json::to_string(result).unwrap_or_else(|_| "null".to_string());
         let script = format!(
             r#"(() => {{
   const id = {req_id_json};
-  const cb = window.__browserRustExtCallbacks && window.__browserRustExtCallbacks[id];
-  if (typeof cb === 'function') {{
-    delete window.__browserRustExtCallbacks[id];
-    cb({result_json});
+  const callbacks = window.__browserRustExtCallbacks;
+  if (callbacks && Object.prototype.hasOwnProperty.call(callbacks, id)) {{
+    const cb = callbacks[id];
+    delete callbacks[id];
+    if (typeof cb === 'function') {{
+      cb({result_json});
+    }}
   }}
 }})();"#
         );
@@ -1216,5 +1313,65 @@ mod tests {
         assert_eq!(compute_tab_id_at_index(&order, 0), Some(10));
         assert_eq!(compute_tab_id_at_index(&order, 3), Some(40));
         assert_eq!(compute_tab_id_at_index(&order, 4), None);
+    }
+
+    #[test]
+    fn navigation_url_allows_only_http_https_and_about_blank() {
+        assert!(is_allowed_navigation_url("https://example.com/path?q=1"));
+        assert!(is_allowed_navigation_url("http://localhost:8080/"));
+        assert!(is_allowed_navigation_url("about:blank"));
+        assert!(is_allowed_navigation_url("  about:blank  "));
+
+        assert!(!is_allowed_navigation_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_allowed_navigation_url("javascript:alert(1)"));
+        assert!(!is_allowed_navigation_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_allowed_navigation_url("ms-msedge:settings"));
+        assert!(!is_allowed_navigation_url("edge://settings"));
+        assert!(!is_allowed_navigation_url("about:srcdoc"));
+        assert!(!is_allowed_navigation_url("not a url"));
+    }
+
+    #[test]
+    fn accelerator_key_mapper_maps_chrome_shortcuts() {
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x54, true, false, false),
+            Some(ShortcutActionId::NewTab)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x54, true, true, false),
+            Some(ShortcutActionId::ReopenClosedTab)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x4E, true, true, false),
+            Some(ShortcutActionId::NewIncognitoWindow)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x74, false, false, false),
+            Some(ShortcutActionId::Reload)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x74, true, false, false),
+            Some(ShortcutActionId::HardReload)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x1B, false, false, false),
+            Some(ShortcutActionId::StopOrEscape)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x25, false, false, true),
+            Some(ShortcutActionId::Back)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x31, true, false, false),
+            Some(ShortcutActionId::SelectTab1)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x39, true, false, false),
+            Some(ShortcutActionId::SelectLastTab)
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x41, false, false, false),
+            None
+        );
     }
 }

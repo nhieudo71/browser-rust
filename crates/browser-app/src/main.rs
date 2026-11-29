@@ -365,6 +365,135 @@ impl AppState {
     }
 }
 
+fn open_download_file_with_shell(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (hinst.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW failed with code {}", hinst.0 as isize));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("Opening download files is only supported on Windows".to_string())
+    }
+}
+
+fn is_extension_authorized_for_tab(
+    extension_manager: &ExtensionManager,
+    tab_url: &str,
+    extension_id: &str,
+) -> bool {
+    extension_manager
+        .matching_payloads_for_url(tab_url)
+        .iter()
+        .any(|p| p.extension_id == extension_id)
+}
+
+fn handle_extension_storage_get(
+    is_incognito: bool,
+    incognito_storage: &HashMap<(String, String), serde_json::Value>,
+    persistent_storage: &Storage,
+    extension_manager: &ExtensionManager,
+    tab_url: Option<&str>,
+    extension_id: &str,
+    keys: Option<&[String]>,
+) -> serde_json::Value {
+    let Some(url) = tab_url else {
+        eprintln!("Warning: rejected ExtensionStorageGet for unknown tab (ext={extension_id})");
+        return serde_json::json!({});
+    };
+    if !is_extension_authorized_for_tab(extension_manager, url, extension_id) {
+        eprintln!(
+            "Warning: rejected unscoped ExtensionStorageGet for ext={extension_id} on url={url}"
+        );
+        return serde_json::json!({});
+    }
+    if is_incognito {
+        let mut out = serde_json::Map::new();
+        match keys {
+            Some(filter_keys) => {
+                for k in filter_keys {
+                    if let Some(v) = incognito_storage.get(&(extension_id.to_string(), k.clone())) {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            None => {
+                for ((ext, k), v) in incognito_storage {
+                    if ext == extension_id {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        serde_json::Value::Object(out)
+    } else {
+        let map = persistent_storage
+            .get_extension_storage(extension_id, keys)
+            .unwrap_or_default();
+        serde_json::Value::Object(map)
+    }
+}
+
+fn handle_extension_storage_set(
+    is_incognito: bool,
+    incognito_storage: &mut HashMap<(String, String), serde_json::Value>,
+    persistent_storage: &Storage,
+    extension_manager: &ExtensionManager,
+    tab_url: Option<&str>,
+    extension_id: &str,
+    items: &serde_json::Value,
+) -> serde_json::Value {
+    let Some(url) = tab_url else {
+        eprintln!("Warning: rejected ExtensionStorageSet for unknown tab (ext={extension_id})");
+        return serde_json::Value::Bool(false);
+    };
+    if !is_extension_authorized_for_tab(extension_manager, url, extension_id) {
+        eprintln!(
+            "Warning: rejected unscoped ExtensionStorageSet for ext={extension_id} on url={url}"
+        );
+        return serde_json::Value::Bool(false);
+    }
+    let Some(map) = items.as_object() else {
+        return serde_json::Value::Bool(false);
+    };
+    if is_incognito {
+        for (k, v) in map {
+            incognito_storage.insert((extension_id.to_string(), k.clone()), v.clone());
+        }
+        serde_json::Value::Bool(true)
+    } else {
+        let ok = persistent_storage
+            .set_extension_storage(extension_id, map)
+            .is_ok();
+        serde_json::Value::Bool(ok)
+    }
+}
+
 struct BrowserWindowState {
     window: Window,
     chrome_webview: WebView,
@@ -378,6 +507,7 @@ struct BrowserWindowState {
     incognito_download_tokens: HashMap<u64, i64>,
     incognito_id_to_token: HashMap<i64, u64>,
     next_incognito_download_id: i64,
+    incognito_extension_storage: HashMap<(String, String), serde_json::Value>,
 }
 
 impl BrowserWindowState {
@@ -527,6 +657,7 @@ fn spawn_browser_window(
             incognito_download_tokens: HashMap::new(),
             incognito_id_to_token: HashMap::new(),
             next_incognito_download_id: -1,
+            incognito_extension_storage: HashMap::new(),
         },
     );
 
@@ -1301,11 +1432,12 @@ fn handle_ipc_command(
                 app_state.get_download(id)
             };
             match lookup {
-                Ok(Some(entry)) if !entry.save_path.trim().is_empty() => {
-                    if let Err(err) = Command::new("cmd")
-                        .args(["/C", "start", "", &entry.save_path])
-                        .spawn()
-                    {
+                Ok(Some(entry))
+                    if entry.state == DownloadState::Completed
+                        && !entry.save_path.trim().is_empty()
+                        && Path::new(&entry.save_path).is_file() =>
+                {
+                    if let Err(err) = open_download_file_with_shell(Path::new(&entry.save_path)) {
                         emit_event(
                             &win.chrome_webview,
                             &IpcEvent::ErrorToast {
@@ -1314,7 +1446,16 @@ fn handle_ipc_command(
                         );
                     }
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: "Download is not completed or file does not exist."
+                                .to_string(),
+                        },
+                    );
+                }
+                Ok(None) => {
                     emit_event(
                         &win.chrome_webview,
                         &IpcEvent::ErrorToast {
@@ -1477,22 +1618,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &proxy,
                     );
                 }
+                UserEvent::ShortcutAction { window_id, action } => {
+                    handle_shortcut_action(
+                        action,
+                        window_id,
+                        &mut windows,
+                        &mut app_state,
+                        &adblock_engine,
+                        target,
+                        &proxy,
+                    );
+                }
                 UserEvent::ContentIpc {
                     window_id,
                     tab_id,
                     msg,
                 } => match msg {
-                    ContentIpcMessage::ContentShortcut { action } => {
-                        handle_shortcut_action(
-                            action,
-                            window_id,
-                            &mut windows,
-                            &mut app_state,
-                            &adblock_engine,
-                            target,
-                            &proxy,
-                        );
-                    }
                     ContentIpcMessage::FindResult {
                         active_match,
                         total_matches,
@@ -1519,16 +1660,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         keys,
                     } => {
                         if let Some(win) = windows.get(&window_id) {
-                            let map = app_state
-                                .storage
-                                .get_extension_storage(&extension_id, keys.as_deref())
-                                .unwrap_or_default();
-                            let json = serde_json::to_string(&map)
-                                .unwrap_or_else(|_| "{}".to_string());
+                            let tab_url = win.tab_manager.tab(tab_id).map(|t| t.url.as_str());
+                            let result = handle_extension_storage_get(
+                                win.is_incognito,
+                                &win.incognito_extension_storage,
+                                &app_state.storage,
+                                &app_state.extension_manager,
+                                tab_url,
+                                &extension_id,
+                                keys.as_deref(),
+                            );
                             win.tab_manager.resolve_extension_storage_callback(
                                 tab_id,
                                 &request_id,
-                                &json,
+                                &result,
                             );
                         }
                     }
@@ -1537,16 +1682,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         extension_id,
                         items,
                     } => {
-                        if let Some(map) = items.as_object() {
-                            let _ = app_state
-                                .storage
-                                .set_extension_storage(&extension_id, map);
-                        }
-                        if let Some(win) = windows.get(&window_id) {
+                        if let Some(win) = windows.get_mut(&window_id) {
+                            let tab_url = win
+                                .tab_manager
+                                .tab(tab_id)
+                                .map(|t| t.url.clone());
+                            let result = handle_extension_storage_set(
+                                win.is_incognito,
+                                &mut win.incognito_extension_storage,
+                                &app_state.storage,
+                                &app_state.extension_manager,
+                                tab_url.as_deref(),
+                                &extension_id,
+                                &items,
+                            );
                             win.tab_manager.resolve_extension_storage_callback(
                                 tab_id,
                                 &request_id,
-                                "true",
+                                &result,
                             );
                         }
                     }
@@ -1933,5 +2086,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn incognito_extension_storage_does_not_persist_and_unscoped_extension_is_rejected() {
+        let db_path = temp_db_path("ext_storage_security");
+        let ext_dir = std::env::temp_dir().join(format!(
+            "browserrust_app_ext_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&ext_dir).expect("create ext dir");
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{
+                "manifest_version": 3,
+                "name": "Scoped Ext",
+                "version": "1.0.0",
+                "content_scripts": [
+                    {
+                        "matches": ["https://allowed.example/*"],
+                        "js": ["content.js"]
+                    }
+                ]
+            }"#,
+        )
+        .expect("write manifest");
+        std::fs::write(ext_dir.join("content.js"), "console.log('ok');").expect("write js");
+
+        {
+            let storage = Storage::open(&db_path).expect("open db");
+            let engine = AdblockEngine::new();
+            let mut state = AppState::new(storage, &engine);
+            let installed = state
+                .extension_manager
+                .install_from_path(&ext_dir)
+                .expect("install mv3 ext");
+            let ext_id = installed.id.clone();
+
+            let mut incognito_map: HashMap<(String, String), serde_json::Value> = HashMap::new();
+
+            // 1. Unscoped/non-matching URL must be rejected for both Set and Get.
+            let denied_set = handle_extension_storage_set(
+                false,
+                &mut incognito_map,
+                &state.storage,
+                &state.extension_manager,
+                Some("https://evil.example/page"),
+                &ext_id,
+                &serde_json::json!({ "token": "secret" }),
+            );
+            assert_eq!(denied_set, serde_json::Value::Bool(false));
+
+            let denied_get = handle_extension_storage_get(
+                false,
+                &incognito_map,
+                &state.storage,
+                &state.extension_manager,
+                Some("https://evil.example/page"),
+                &ext_id,
+                None,
+            );
+            assert_eq!(denied_get, serde_json::json!({}));
+
+            // Unknown extension ID on matching URL must also be rejected.
+            let unknown_ext_set = handle_extension_storage_set(
+                false,
+                &mut incognito_map,
+                &state.storage,
+                &state.extension_manager,
+                Some("https://allowed.example/page"),
+                "mv3_nonexistent",
+                &serde_json::json!({ "token": "secret" }),
+            );
+            assert_eq!(unknown_ext_set, serde_json::Value::Bool(false));
+
+            // 2. Incognito ExtensionStorageSet writes to ephemeral map and NOT to SQLite.
+            let incog_set = handle_extension_storage_set(
+                true,
+                &mut incognito_map,
+                &state.storage,
+                &state.extension_manager,
+                Some("https://allowed.example/page"),
+                &ext_id,
+                &serde_json::json!({ "theme": "dark" }),
+            );
+            assert_eq!(incog_set, serde_json::Value::Bool(true));
+
+            let incog_get = handle_extension_storage_get(
+                true,
+                &incognito_map,
+                &state.storage,
+                &state.extension_manager,
+                Some("https://allowed.example/page"),
+                &ext_id,
+                Some(&["theme".to_string()]),
+            );
+            assert_eq!(incog_get, serde_json::json!({ "theme": "dark" }));
+
+            // Persistent SQLite storage must remain empty.
+            let persisted = state
+                .storage
+                .get_extension_storage(&ext_id, None)
+                .expect("query sqlite ext storage");
+            assert!(persisted.is_empty());
+        }
+
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_dir_all(ext_dir);
     }
 }

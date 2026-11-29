@@ -109,7 +109,6 @@ pub enum IpcCommand {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "payload")]
 pub enum ContentIpcMessage {
-    ContentShortcut { action: ShortcutActionId },
     FindResult {
         active_match: usize,
         total_matches: usize,
@@ -547,13 +546,19 @@ mod tests {
         ];
 
         for (wire, action) in actions {
-            let raw = format!(r#"{{"type":"ContentShortcut","payload":{{"action":"{wire}"}}}}"#);
-            let parsed: ContentIpcMessage = serde_json::from_str(&raw)
+            let raw = format!(r#"{{"type":"ShortcutAction","payload":{{"action":"{wire}"}}}}"#);
+            let parsed: IpcCommand = serde_json::from_str(&raw)
                 .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
-            assert_eq!(parsed, ContentIpcMessage::ContentShortcut { action });
+            assert_eq!(parsed, IpcCommand::ShortcutAction { action });
 
-            let reserialized = serde_json::to_string(&parsed).expect("serialize content msg");
+            let reserialized = serde_json::to_string(&parsed).expect("serialize shortcut cmd");
             assert_eq!(reserialized, raw);
+
+            let content_raw = format!(r#"{{"type":"ContentShortcut","payload":{{"action":"{wire}"}}}}"#);
+            assert!(
+                serde_json::from_str::<ContentIpcMessage>(&content_raw).is_err(),
+                "ContentIpcMessage must reject ContentShortcut"
+            );
         }
 
         let find_raw = r#"{"type":"FindResult","payload":{"active_match":2,"total_matches":7}}"#;
