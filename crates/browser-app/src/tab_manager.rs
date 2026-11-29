@@ -19,7 +19,7 @@ use wry::WebViewExtWindows;
 use crate::adblock_interceptor::{attach_adblock_interceptor, build_cosmetic_injection_script};
 use crate::ipc::{ContentIpcMessage, FindDirection, IpcCommand, TabSummary, ZoomDirection};
 
-pub const DEFAULT_NEW_TAB_URL: &str = "https://duckduckgo.com";
+pub const DEFAULT_NEW_TAB_URL: &str = "about:blank";
 pub const CHROME_HEIGHT: f64 = 76.0;
 pub const FIND_BAR_HEIGHT: f64 = 40.0;
 pub const MAX_CLOSED_TABS: usize = 25;

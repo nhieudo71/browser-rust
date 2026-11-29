@@ -322,7 +322,10 @@
     }
 
     if (document.activeElement !== el.omniboxInput) {
-      el.omniboxInput.value = state.current_url || "";
+      el.omniboxInput.value =
+        state.current_url && state.current_url !== "about:blank"
+          ? state.current_url
+          : "";
     }
 
     const activeTab = state.tabs.find((t) => t.id === state.active_tab_id);

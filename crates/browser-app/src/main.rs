@@ -471,8 +471,15 @@ fn spawn_browser_window(
     } else {
         "BrowserRust"
     };
+    let window_icon = tao::window::Icon::from_rgba(
+        include_bytes!("../../../assets/icon_64x64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
     let window = WindowBuilder::new()
         .with_title(title)
+        .with_window_icon(window_icon)
         .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
         .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
         .build(target)?;
