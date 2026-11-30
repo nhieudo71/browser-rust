@@ -146,6 +146,16 @@ pub fn decrypt_secret(ciphertext: &[u8]) -> Result<String, StorageError> {
     ))
 }
 
+/// Alias for [`encrypt_secret`]: encrypts a UTF-8 secret using Windows DPAPI.
+pub fn protect_secret(plaintext: &str) -> Result<Vec<u8>, StorageError> {
+    encrypt_secret(plaintext)
+}
+
+/// Alias for [`decrypt_secret`]: decrypts a Windows DPAPI ciphertext blob back into a UTF-8 secret.
+pub fn unprotect_secret(ciphertext: &[u8]) -> Result<String, StorageError> {
+    decrypt_secret(ciphertext)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

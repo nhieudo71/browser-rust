@@ -5,7 +5,10 @@ mod ai_manager;
 mod download_manager;
 mod filter_updater;
 mod ipc;
+mod local_api;
 mod media_sniffer;
+mod profile_manager;
+mod sync_manager;
 mod tab_manager;
 mod translator;
 
@@ -46,7 +49,9 @@ use ipc::{
     IpcEvent, ShortcutActionId, ZoomDirection, resolve_omnibox_input,
 };
 use media_sniffer::MediaItem;
-use tab_manager::{DEFAULT_NEW_TAB_URL, TabManager, UserEvent, is_magnet_uri};
+use tab_manager::{
+    DEFAULT_NEW_TAB_URL, TabManager, TabManagerProfileConfig, UserEvent, is_magnet_uri,
+};
 
 const CHROME_HTML: &str = include_str!("../../../ui/chrome/index.html");
 const CHROME_CSS: &str = include_str!("../../../ui/chrome/styles.css");
@@ -87,7 +92,7 @@ struct DownloadTelemetry {
 }
 
 struct AppState {
-    storage: Storage,
+    storage: Arc<Storage>,
     search_engine: SearchEngineId,
     adblock_enabled: bool,
     adblock_global_enabled: bool,
@@ -117,10 +122,22 @@ struct AppState {
     active_ai_provider: String,
     active_ai_model: String,
     restore_session_on_startup: bool,
+    // v5 state
+    tab_layout: String,
+    sidebar_collapsed: bool,
+    google_client_id: String,
+    sync_in_progress: bool,
+    sync_last_error: Option<String>,
+    local_api_enabled: bool,
+    local_api_port: u16,
+    local_api_handle: Option<local_api::LocalApiHandle>,
+    profile_registry: profile_manager::ProfileRuntimeRegistry,
+    sync_runtime: sync_manager::SyncRuntime,
 }
 
 impl AppState {
     fn new(storage: Storage, adblock_engine: &AdblockEngine) -> Self {
+        let storage = Arc::new(storage);
         let settings = match storage.get_settings() {
             Ok(settings) => settings,
             Err(err) => {
@@ -184,6 +201,17 @@ impl AppState {
             active_ai_provider,
             active_ai_model,
             restore_session_on_startup: settings.restore_session_on_startup,
+            tab_layout: settings.tab_layout,
+            sidebar_collapsed: false,
+            google_client_id: settings.google_client_id,
+            sync_in_progress: false,
+            sync_last_error: None,
+            local_api_enabled: settings.local_api_enabled,
+            local_api_port: settings.local_api_port,
+            local_api_handle: None,
+            profile_registry: profile_manager::ProfileRuntimeRegistry::new(),
+            sync_runtime: sync_manager::SyncRuntime::new()
+                .expect("failed to initialize SyncRuntime"),
         }
     }
 
@@ -199,41 +227,88 @@ impl AppState {
         Ok(())
     }
 
-    fn is_bookmarked(&self, url: &str) -> bool {
+    fn is_bookmarked_for_profile(&self, profile_id: &str, url: &str) -> bool {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return false;
         }
-        self.storage.is_bookmarked(trimmed).unwrap_or(false)
+        self.storage
+            .is_bookmarked_for_profile(profile_id, trimmed)
+            .unwrap_or(false)
     }
 
-    fn toggle_bookmark(&self, url: &str, title: &str) -> Result<Vec<Bookmark>, StorageError> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn is_bookmarked(&self, url: &str) -> bool {
+        self.is_bookmarked_for_profile(storage::DEFAULT_PROFILE_ID, url)
+    }
+
+    fn toggle_bookmark_for_profile(
+        &self,
+        profile_id: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<Vec<Bookmark>, StorageError> {
         let trimmed = url.trim();
         if !trimmed.is_empty() && trimmed != "about:blank" {
-            if self.storage.is_bookmarked(trimmed)? {
-                self.storage.remove_bookmark_by_url(trimmed)?;
+            if self.storage.is_bookmarked_for_profile(profile_id, trimmed)? {
+                self.storage.remove_bookmark_for_profile(profile_id, trimmed)?;
+                let _ = self
+                    .storage
+                    .record_sync_tombstone("bookmark", trimmed, profile_id);
             } else {
                 let entry_title = if title.trim().is_empty() {
                     trimmed
                 } else {
                     title.trim()
                 };
-                self.storage.add_bookmark(trimmed, entry_title)?;
+                self.storage
+                    .add_bookmark_for_profile(profile_id, trimmed, entry_title)?;
             }
         }
-        self.storage.list_bookmarks()
+        self.storage.list_bookmarks_for_profile(profile_id)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn toggle_bookmark(&self, url: &str, title: &str) -> Result<Vec<Bookmark>, StorageError> {
+        self.toggle_bookmark_for_profile(storage::DEFAULT_PROFILE_ID, url, title)
+    }
+
+    fn list_bookmarks_for_profile(&self, profile_id: &str) -> Result<Vec<Bookmark>, StorageError> {
+        self.storage.list_bookmarks_for_profile(profile_id)
+    }
+
+    #[allow(dead_code)]
     fn list_bookmarks(&self) -> Result<Vec<Bookmark>, StorageError> {
-        self.storage.list_bookmarks()
+        self.list_bookmarks_for_profile(storage::DEFAULT_PROFILE_ID)
     }
 
-    fn delete_bookmark(&self, id: i64) -> Result<Vec<Bookmark>, StorageError> {
+    fn delete_bookmark_for_profile(
+        &self,
+        profile_id: &str,
+        id: i64,
+    ) -> Result<Vec<Bookmark>, StorageError> {
+        if let Ok(existing) = self.storage.list_bookmarks_for_profile(profile_id)
+            && let Some(bm) = existing.into_iter().find(|b| b.id == id)
+        {
+            let _ = self
+                .storage
+                .record_sync_tombstone("bookmark", &bm.url, profile_id);
+        }
         self.storage.remove_bookmark_by_id(id)?;
-        self.storage.list_bookmarks()
+        self.storage.list_bookmarks_for_profile(profile_id)
     }
 
-    fn record_visit(&self, url: &str, title: &str) -> Result<(), StorageError> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn delete_bookmark(&self, id: i64) -> Result<Vec<Bookmark>, StorageError> {
+        self.delete_bookmark_for_profile(storage::DEFAULT_PROFILE_ID, id)
+    }
+
+    fn record_visit_for_profile(
+        &self,
+        profile_id: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<(), StorageError> {
         if !is_http_url(url) {
             return Ok(());
         }
@@ -242,23 +317,46 @@ impl AppState {
         } else {
             title.trim()
         };
-        self.storage.record_visit(url, entry_title)
+        self.storage
+            .record_visit_for_profile(profile_id, url, entry_title)
     }
 
-    fn record_visit_for_window(
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn record_visit(&self, url: &str, title: &str) -> Result<(), StorageError> {
+        self.record_visit_for_profile(storage::DEFAULT_PROFILE_ID, url, title)
+    }
+
+    fn record_visit_for_profile_window(
         &self,
         is_incognito: bool,
+        profile_id: &str,
         url: &str,
         title: &str,
     ) -> Result<(), StorageError> {
         if is_incognito {
             return Ok(());
         }
-        self.record_visit(url, title)
+        self.record_visit_for_profile(profile_id, url, title)
     }
 
-    fn query_history(
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn record_visit_for_window(
+        &self,
+        is_incognito: bool,
+        url: &str,
+        title: &str,
+    ) -> Result<(), StorageError> {
+        self.record_visit_for_profile_window(
+            is_incognito,
+            storage::DEFAULT_PROFILE_ID,
+            url,
+            title,
+        )
+    }
+
+    fn query_history_for_profile(
         &mut self,
+        profile_id: &str,
         query: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<HistoryEntry>, StorageError> {
@@ -269,22 +367,38 @@ impl AppState {
         let max_items = limit.unwrap_or(100) as usize;
         self.last_history_query = normalized_query.clone();
         self.last_history_limit = max_items;
-        match normalized_query.as_deref() {
-            Some(q) => self.storage.search_history(q, max_items),
-            None => self.storage.list_recent_history(max_items),
-        }
+        self.storage
+            .list_history_for_profile(profile_id, normalized_query.as_deref(), max_items)
     }
 
-    fn current_history_snapshot(&self) -> Result<Vec<HistoryEntry>, StorageError> {
-        match self.last_history_query.as_deref() {
-            Some(q) => self.storage.search_history(q, self.last_history_limit),
-            None => self.storage.list_recent_history(self.last_history_limit),
-        }
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn query_history(
+        &mut self,
+        query: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.query_history_for_profile(storage::DEFAULT_PROFILE_ID, query, limit)
     }
 
-    fn clear_history(&self) -> Result<Vec<HistoryEntry>, StorageError> {
-        self.storage.clear_history()?;
+    fn current_history_snapshot_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.storage.list_history_for_profile(
+            profile_id,
+            self.last_history_query.as_deref(),
+            self.last_history_limit,
+        )
+    }
+
+    fn clear_history_for_profile(&self, profile_id: &str) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.storage.clear_history_for_profile(profile_id)?;
         Ok(Vec::new())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn clear_history(&self) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.clear_history_for_profile(storage::DEFAULT_PROFILE_ID)
     }
 
     fn toggle_adblock(
@@ -352,16 +466,135 @@ impl AppState {
         Ok(())
     }
 
+    fn set_tab_layout(&mut self, layout: &str) -> Result<String, StorageError> {
+        let normalized = layout.trim().to_ascii_lowercase();
+        self.storage.set_tab_layout(&normalized)?;
+        self.tab_layout = normalized.clone();
+        Ok(normalized)
+    }
+
+    fn set_google_client_id(&mut self, client_id: &str) -> Result<(), StorageError> {
+        let trimmed = client_id.trim();
+        self.storage.set_google_client_id(trimmed)?;
+        self.google_client_id = trimmed.to_string();
+        Ok(())
+    }
+
+    fn set_local_api_config(
+        &mut self,
+        enabled: bool,
+        port: u16,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) -> Result<(), String> {
+        let clamped_port = storage::clamp_local_api_port(port);
+        self.storage
+            .set_local_api_enabled(enabled)
+            .map_err(|e| format!("Failed to save local API enabled flag: {e}"))?;
+        self.storage
+            .set_local_api_port(clamped_port)
+            .map_err(|e| format!("Failed to save local API port: {e}"))?;
+        self.local_api_enabled = enabled;
+        self.local_api_port = clamped_port;
+
+        // Always restart/stop cleanly when config changes.
+        self.stop_local_api_server();
+        if enabled {
+            self.start_local_api_server(proxy)?;
+        }
+        Ok(())
+    }
+
+    fn start_local_api_server(&mut self, proxy: &EventLoopProxy<UserEvent>) -> Result<(), String> {
+        if self.local_api_handle.is_some() {
+            return Ok(());
+        }
+        let handler: Arc<dyn local_api::LocalApiHandler> = Arc::new(AppLocalApiHandler {
+            proxy: proxy.clone(),
+        });
+        let handle = self.sync_runtime.block_on(local_api::start_local_api(
+            self.local_api_port,
+            Arc::clone(&self.storage),
+            handler,
+        ))?;
+        self.local_api_port = handle.addr().port();
+        self.local_api_handle = Some(handle);
+        Ok(())
+    }
+
+    fn stop_local_api_server(&mut self) {
+        if let Some(mut handle) = self.local_api_handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    fn build_local_api_status_event(&self, include_full_token: bool) -> IpcEvent {
+        let token = self
+            .storage
+            .get_or_create_dpapi_token(local_api::LOCAL_API_TOKEN_ID)
+            .unwrap_or_default();
+        let token_masked = storage::mask_secret_key(&token);
+        let token_full = if include_full_token && !token.is_empty() {
+            Some(token)
+        } else {
+            None
+        };
+        IpcEvent::LocalApiStatus {
+            enabled: self.local_api_enabled,
+            port: self.local_api_port,
+            running: self.local_api_handle.is_some(),
+            token_masked,
+            token_full,
+        }
+    }
+
+    fn build_profiles_list_event(&self) -> Result<IpcEvent, StorageError> {
+        let profiles = self.storage.list_profiles()?;
+        let groups = self.storage.list_profile_groups()?;
+        let running_ids = self
+            .profile_registry
+            .list_running()
+            .into_iter()
+            .map(|r| r.profile_id)
+            .collect();
+        Ok(IpcEvent::ProfilesList {
+            profiles,
+            groups,
+            running_ids,
+        })
+    }
+
+    fn save_session_tabs_for_profile(
+        &self,
+        profile_id: &str,
+        tabs: &[storage::SessionTab],
+    ) -> Result<(), StorageError> {
+        self.storage.save_session_tabs_for_profile(profile_id, tabs)
+    }
+
+    fn load_session_tabs_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<storage::SessionTab>, StorageError> {
+        self.storage.load_session_tabs_for_profile(profile_id)
+    }
+
+    fn clear_session_tabs_for_profile(&self, profile_id: &str) -> Result<(), StorageError> {
+        self.storage.clear_session_tabs_for_profile(profile_id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn save_session_tabs(&self, tabs: &[storage::SessionTab]) -> Result<(), StorageError> {
-        self.storage.save_session_tabs(tabs)
+        self.save_session_tabs_for_profile(storage::DEFAULT_PROFILE_ID, tabs)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn load_session_tabs(&self) -> Result<Vec<storage::SessionTab>, StorageError> {
-        self.storage.load_session_tabs()
+        self.load_session_tabs_for_profile(storage::DEFAULT_PROFILE_ID)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn clear_session_tabs(&self) -> Result<(), StorageError> {
-        self.storage.clear_session_tabs()
+        self.clear_session_tabs_for_profile(storage::DEFAULT_PROFILE_ID)
     }
 
     fn next_translate_request_id(&mut self, tab_id: u64) -> String {
@@ -909,11 +1142,85 @@ fn handle_extension_storage_set(
     }
 }
 
+struct AppLocalApiHandler {
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl local_api::LocalApiHandler for AppLocalApiHandler {
+    fn start_profile(&self, profile_id: String) -> Result<local_api::ProfileLaunchInfo, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.proxy
+            .send_event(UserEvent::LocalApiStartProfile {
+                profile_id,
+                reply: tx,
+            })
+            .map_err(|_| "event loop is closed".to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(15))
+            .map_err(|_| "timed out waiting for profile launch".to_string())?
+    }
+
+    fn stop_profile(&self, profile_id: String) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.proxy
+            .send_event(UserEvent::LocalApiStopProfile {
+                profile_id,
+                reply: tx,
+            })
+            .map_err(|_| "event loop is closed".to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(15))
+            .map_err(|_| "timed out waiting for profile stop".to_string())?
+    }
+
+    fn running_profiles(&self) -> Vec<local_api::ProfileLaunchInfo> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self
+            .proxy
+            .send_event(UserEvent::LocalApiListRunning { reply: tx })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_default()
+    }
+}
+
+fn allocate_ephemeral_local_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate ephemeral CDP port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read allocated CDP port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn parse_profile_fingerprint(profile: &storage::ProfileRecord) -> Option<fingerprint_core::FingerprintProfile> {
+    let raw = profile.fingerprint_json.trim();
+    if !raw.is_empty() && raw != "{}" {
+        if let Ok(fp) = serde_json::from_str::<fingerprint_core::FingerprintProfile>(raw) {
+            return Some(fp);
+        }
+    }
+    if profile.id != storage::DEFAULT_PROFILE_ID && profile.fingerprint_seed > 0 {
+        return Some(fingerprint_core::generate_fingerprint(
+            profile.fingerprint_seed as u64,
+        ));
+    }
+    None
+}
+
 struct BrowserWindowState {
     window: Window,
     chrome_webview: WebView,
     tab_manager: TabManager,
     is_incognito: bool,
+    profile_id: String,
+    profile_name: String,
+    profile_color: String,
+    #[allow(dead_code)]
+    fingerprint: Option<fingerprint_core::FingerprintProfile>,
     window_blocked_count: u64,
     find_query: String,
     find_active_match: usize,
@@ -1062,6 +1369,7 @@ impl BrowserWindowState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_browser_window(
     target: &EventLoopWindowTarget<UserEvent>,
     proxy: &EventLoopProxy<UserEvent>,
@@ -1070,11 +1378,14 @@ fn spawn_browser_window(
     is_incognito: bool,
     initial_tabs: &[storage::SessionTab],
     default_unlock_copy: bool,
+    profile_cfg: TabManagerProfileConfig,
 ) -> Result<WindowId, Box<dyn std::error::Error>> {
     let title = if is_incognito {
-        "BrowserRust (Private)"
+        "BrowserRust (Private)".to_string()
+    } else if profile_cfg.profile_id == storage::DEFAULT_PROFILE_ID {
+        "BrowserRust".to_string()
     } else {
-        "BrowserRust"
+        format!("BrowserRust — {}", profile_cfg.profile_name)
     };
     let window_icon = tao::window::Icon::from_rgba(
         include_bytes!("../../../assets/icon_64x64.rgba").to_vec(),
@@ -1083,7 +1394,7 @@ fn spawn_browser_window(
     )
     .ok();
     let window = WindowBuilder::new()
-        .with_title(title)
+        .with_title(&title)
         .with_window_icon(window_icon)
         .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
         .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
@@ -1094,6 +1405,11 @@ fn spawn_browser_window(
         .inner_size()
         .to_logical::<f64>(window.scale_factor());
 
+    let profile_id = profile_cfg.profile_id.clone();
+    let profile_name = profile_cfg.profile_name.clone();
+    let profile_color = profile_cfg.profile_color.clone();
+    let fingerprint = profile_cfg.fingerprint.clone();
+
     let tab_manager = TabManager::new(
         &window,
         initial_size,
@@ -1103,6 +1419,7 @@ fn spawn_browser_window(
         Some(DEFAULT_NEW_TAB_URL),
         initial_tabs,
         default_unlock_copy,
+        profile_cfg,
     )?;
 
     let ipc_proxy = proxy.clone();
@@ -1125,6 +1442,9 @@ fn spawn_browser_window(
         })
         .build_as_child(&window)?;
 
+    // Ensure Chrome WebView sits underneath Content WebViews in z-order (required for vertical sidebar).
+    tab_manager::send_chrome_webview_to_bottom(&chrome_webview, &window);
+
     windows.insert(
         window_id,
         BrowserWindowState {
@@ -1132,6 +1452,10 @@ fn spawn_browser_window(
             chrome_webview,
             tab_manager,
             is_incognito,
+            profile_id,
+            profile_name,
+            profile_color,
+            fingerprint,
             window_blocked_count: 0,
             find_query: String::new(),
             find_active_match: 0,
@@ -1150,6 +1474,177 @@ fn spawn_browser_window(
     );
 
     Ok(window_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_profile_window(
+    profile_id: &str,
+    cdp_port: Option<u16>,
+    target: &EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
+    adblock_engine: &Arc<AdblockEngine>,
+    windows: &mut HashMap<WindowId, BrowserWindowState>,
+    app_state: &mut AppState,
+) -> Result<(WindowId, Option<u16>), String> {
+    let valid_id = profile_manager::validate_profile_id(profile_id)?;
+
+    // If profile is already open in a window, focus it instead of opening a duplicate.
+    if let Some(existing_wid) = app_state.profile_registry.window_id_for_profile(valid_id) {
+        if let Some(win) = windows.get(&existing_wid) {
+            win.window.set_focus();
+            let existing_cdp = app_state
+                .profile_registry
+                .list_running()
+                .into_iter()
+                .find(|r| r.profile_id == valid_id)
+                .and_then(|r| r.cdp_port);
+            return Ok((existing_wid, existing_cdp));
+        }
+        // Stale registry entry: clean up before launching.
+        app_state.profile_registry.unregister_by_profile(valid_id);
+    }
+
+    let profile = app_state
+        .storage
+        .get_profile(valid_id)
+        .map_err(|e| format!("Failed to load profile `{valid_id}`: {e}"))?
+        .ok_or_else(|| format!("Profile `{valid_id}` not found"))?;
+
+    let profile_dir = if valid_id == storage::DEFAULT_PROFILE_ID {
+        tab_manager::default_webview_profile_dir()
+    } else {
+        profile_manager::profile_webview_data_dir(valid_id)?
+    };
+
+    let lock = profile_manager::ProfileLock::acquire(&profile_dir)?;
+
+    let fingerprint = parse_profile_fingerprint(&profile);
+
+    let mut proxy_forwarder: Option<proxy_core::LocalProxyForwarder> = None;
+    let mut proxy_arg: Option<String> = None;
+    if let Some(ref proxy_id) = profile.proxy_id {
+        if let Some(secret) = app_state
+            .storage
+            .get_proxy_secret(proxy_id)
+            .map_err(|e| format!("Failed to load proxy credentials: {e}"))?
+        {
+            let scheme = proxy_core::ProxyScheme::from_str(&secret.scheme)
+                .map_err(|e| format!("Invalid proxy scheme: {e}"))?;
+            let cfg = proxy_core::ProxyConfig {
+                scheme,
+                host: secret.host,
+                port: secret.port,
+                username: if secret.username.trim().is_empty() {
+                    None
+                } else {
+                    Some(secret.username)
+                },
+                password: if secret.password.is_empty() {
+                    None
+                } else {
+                    Some(secret.password)
+                },
+            };
+            let forwarder = app_state
+                .sync_runtime
+                .block_on(proxy_core::LocalProxyForwarder::start(cfg))
+                .map_err(|e| format!("Failed to start local proxy forwarder: {e}"))?;
+            proxy_arg = Some(forwarder.browser_arg());
+            proxy_forwarder = Some(forwarder);
+        }
+    }
+
+    let browser_args = profile_manager::build_profile_browser_args(
+        proxy_arg.as_deref(),
+        fingerprint.as_ref(),
+        cdp_port,
+    );
+
+    let initial_tabs = if app_state.restore_session_on_startup {
+        app_state
+            .load_session_tabs_for_profile(valid_id)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let profile_cfg = TabManagerProfileConfig {
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        profile_color: profile.color.clone(),
+        profile_data_dir: Some(profile_dir),
+        fingerprint: fingerprint.clone(),
+        browser_args,
+        tab_layout: app_state.tab_layout.clone(),
+        sidebar_collapsed: app_state.sidebar_collapsed,
+    };
+
+    let wid = spawn_browser_window(
+        target,
+        proxy,
+        adblock_engine,
+        windows,
+        false,
+        &initial_tabs,
+        app_state.unlock_copy_default,
+        profile_cfg,
+    )
+    .map_err(|e| format!("Failed to open profile window: {e}"))?;
+
+    app_state.profile_registry.register(
+        profile.id.clone(),
+        wid,
+        cdp_port,
+        Some(lock),
+        proxy_forwarder,
+        fingerprint,
+    );
+    let _ = app_state.storage.touch_last_opened(&profile.id);
+
+    if let Ok(evt) = app_state.build_profiles_list_event() {
+        broadcast_event(windows, &evt);
+    }
+
+    Ok((wid, cdp_port))
+}
+
+fn close_window_and_cleanup(
+    window_id: WindowId,
+    windows: &mut HashMap<WindowId, BrowserWindowState>,
+    app_state: &mut AppState,
+) {
+    if let Some(removed_win) = windows.remove(&window_id) {
+        persist_window_session(&removed_win, app_state);
+        for (_, ctrl) in removed_win.incognito_mt_controls {
+            ctrl.cancel();
+        }
+        for token in removed_win.incognito_download_tokens.into_keys() {
+            let _ = download_manager::cancel_download(token);
+        }
+        for (_, torrent_id) in removed_win.incognito_torrent_ids {
+            let _ = app_state.torrent_manager.cancel(torrent_id);
+        }
+        app_state.ai_manager.clear_window(window_id);
+        app_state.profile_registry.unregister_by_window(window_id);
+        if !windows.is_empty()
+            && let Ok(evt) = app_state.build_profiles_list_event()
+        {
+            broadcast_event(windows, &evt);
+        }
+    }
+}
+
+fn stop_profile_window(
+    profile_id: &str,
+    windows: &mut HashMap<WindowId, BrowserWindowState>,
+    app_state: &mut AppState,
+) -> Result<(), String> {
+    let valid_id = profile_manager::validate_profile_id(profile_id)?;
+    let Some(wid) = app_state.profile_registry.window_id_for_profile(valid_id) else {
+        return Err(format!("Profile `{valid_id}` is not currently running"));
+    };
+    close_window_and_cleanup(wid, windows, app_state);
+    Ok(())
 }
 
 fn sync_window_layout(win: &mut BrowserWindowState) {
@@ -1197,7 +1692,7 @@ fn persist_window_session(win: &BrowserWindowState, app_state: &AppState) {
         return;
     }
     let snapshot = win.tab_manager.export_session_tabs();
-    if let Err(err) = app_state.save_session_tabs(&snapshot) {
+    if let Err(err) = app_state.save_session_tabs_for_profile(&win.profile_id, &snapshot) {
         eprintln!("Warning: failed to persist session tabs: {err}");
     }
 }
@@ -1208,7 +1703,7 @@ fn emit_state_update(win: &BrowserWindowState, app_state: &AppState) {
     let payload = BrowserStatePayload {
         tabs: win.tab_manager.tab_summaries(),
         active_tab_id: win.tab_manager.active_tab_id(),
-        is_bookmarked: app_state.is_bookmarked(&current_url),
+        is_bookmarked: app_state.is_bookmarked_for_profile(&win.profile_id, &current_url),
         current_url,
         can_go_back: active.map(|t| t.can_go_back).unwrap_or(false),
         can_go_forward: active.map(|t| t.can_go_forward).unwrap_or(false),
@@ -1234,6 +1729,12 @@ fn emit_state_update(win: &BrowserWindowState, app_state: &AppState) {
         active_ai_provider: app_state.active_ai_provider.clone(),
         active_ai_model: app_state.active_ai_model.clone(),
         restore_session_on_startup: app_state.restore_session_on_startup,
+        tab_layout: win.tab_manager.tab_layout().to_string(),
+        sidebar_collapsed: win.tab_manager.sidebar_collapsed(),
+        profile_id: win.profile_id.clone(),
+        profile_name: win.profile_name.clone(),
+        profile_color: win.profile_color.clone(),
+        split_tab_id: win.tab_manager.split_tab_id(),
     };
     emit_event(&win.chrome_webview, &IpcEvent::StateUpdate(payload));
 }
@@ -1960,7 +2461,7 @@ fn toggle_active_bookmark(win: &BrowserWindowState, app_state: &AppState) {
     if let Some(tab) = win.tab_manager.active_tab() {
         let url = tab.url.clone();
         let title = tab.title.clone();
-        match app_state.toggle_bookmark(&url, &title) {
+        match app_state.toggle_bookmark_for_profile(&win.profile_id, &url, &title) {
             Ok(bookmarks) => {
                 emit_event(&win.chrome_webview, &IpcEvent::BookmarksData { bookmarks });
             }
@@ -1987,6 +2488,14 @@ fn handle_shortcut_action(
     proxy: &EventLoopProxy<UserEvent>,
 ) {
     if action == ShortcutActionId::NewIncognitoWindow {
+        let incog_cfg = TabManagerProfileConfig {
+            profile_id: "incognito".to_string(),
+            profile_name: "Private".to_string(),
+            profile_color: "#6b7280".to_string(),
+            tab_layout: app_state.tab_layout.clone(),
+            sidebar_collapsed: app_state.sidebar_collapsed,
+            ..Default::default()
+        };
         if let Err(err) = spawn_browser_window(
             target,
             proxy,
@@ -1995,6 +2504,7 @@ fn handle_shortcut_action(
             true,
             &[],
             app_state.unlock_copy_default,
+            incog_cfg,
         ) {
             if let Some(win) = windows.get(&window_id) {
                 emit_event(
@@ -2268,6 +2778,14 @@ fn handle_ipc_command(
 ) {
     match cmd {
         IpcCommand::NewIncognitoWindow => {
+            let incog_cfg = TabManagerProfileConfig {
+                profile_id: "incognito".to_string(),
+                profile_name: "Private".to_string(),
+                profile_color: "#6b7280".to_string(),
+                tab_layout: app_state.tab_layout.clone(),
+                sidebar_collapsed: app_state.sidebar_collapsed,
+                ..Default::default()
+            };
             if let Err(err) = spawn_browser_window(
                 target,
                 proxy,
@@ -2276,6 +2794,7 @@ fn handle_ipc_command(
                 true,
                 &[],
                 app_state.unlock_copy_default,
+                incog_cfg,
             ) {
                 if let Some(win) = windows.get(&window_id) {
                     emit_event(
@@ -2287,6 +2806,1077 @@ fn handle_ipc_command(
                 }
             } else {
                 broadcast_state_updates(windows, app_state);
+            }
+            return;
+        }
+        IpcCommand::SetTabLayout { layout } => {
+            match app_state.set_tab_layout(&layout) {
+                Ok(normalized) => {
+                    for win in windows.values_mut() {
+                        win.tab_manager.set_tab_layout(&normalized);
+                        sync_window_layout(win);
+                        tab_manager::send_chrome_webview_to_bottom(&win.chrome_webview, &win.window);
+                    }
+                    broadcast_state_updates(windows, app_state);
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Failed to set tab layout: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::SetSidebarCollapsed { collapsed } => {
+            app_state.sidebar_collapsed = collapsed;
+            if let Some(win) = windows.get_mut(&window_id) {
+                win.tab_manager.set_sidebar_collapsed(collapsed);
+                sync_window_layout(win);
+                emit_state_update(win, app_state);
+            }
+            return;
+        }
+        IpcCommand::ListProfiles => {
+            if let Some(win) = windows.get(&window_id) {
+                match app_state.build_profiles_list_event() {
+                    Ok(evt) => emit_event(&win.chrome_webview, &evt),
+                    Err(err) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to list profiles: {err}"),
+                        },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::CreateProfile {
+            name,
+            group_id,
+            color,
+            notes,
+            proxy_id,
+            tags,
+            seed,
+            sync_enabled,
+        } => {
+            let eff_seed = seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1);
+                (nanos & (i64::MAX as u64)).max(1)
+            });
+            let fp = fingerprint_core::generate_fingerprint(eff_seed);
+            let fp_json = serde_json::to_string(&fp).unwrap_or_else(|_| "{}".to_string());
+            let input = storage::NewProfileInput {
+                name,
+                group_id,
+                tags: tags.unwrap_or_default(),
+                color,
+                notes,
+                proxy_id,
+                fingerprint_seed: Some((eff_seed & (i64::MAX as u64)) as i64),
+                fingerprint_json: Some(fp_json),
+                sync_enabled: sync_enabled.unwrap_or(false),
+            };
+            match app_state.storage.create_profile(&input) {
+                Ok(created) => {
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: format!("Created profile \"{}\".", created.name),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to create profile: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::BatchCreateProfiles {
+            prefix,
+            count,
+            group_id,
+            color,
+        } => {
+            let clamped = count.clamp(1, 50);
+            let template = storage::NewProfileInput {
+                name: prefix.clone(),
+                group_id,
+                color,
+                ..Default::default()
+            };
+            match app_state.storage.batch_create_profiles(&prefix, clamped, &template) {
+                Ok(created) => {
+                    for p in &created {
+                        let fp =
+                            fingerprint_core::generate_fingerprint(p.fingerprint_seed.max(1) as u64);
+                        if let Ok(fp_json) = serde_json::to_string(&fp) {
+                            let _ = app_state.storage.update_profile(
+                                &p.id,
+                                &storage::UpdateProfileInput {
+                                    fingerprint_json: Some(fp_json),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: format!("Created {} profiles.", created.len()),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Batch create failed: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::UpdateProfile {
+            id,
+            name,
+            group_id,
+            color,
+            notes,
+            proxy_id,
+            tags,
+            fingerprint_json,
+            sync_enabled,
+        } => {
+            let input = storage::UpdateProfileInput {
+                name,
+                group_id,
+                tags,
+                color,
+                notes,
+                proxy_id,
+                fingerprint_seed: None,
+                fingerprint_json,
+                sync_enabled,
+            };
+            match app_state.storage.update_profile(&id, &input) {
+                Ok(Some(updated)) => {
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: format!("Updated profile \"{}\".", updated.name),
+                            },
+                        );
+                    }
+                }
+                Ok(None) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: "Profile not found.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to update profile: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::DeleteProfile { id } => {
+            if app_state.profile_registry.is_running(&id) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast {
+                            ok: false,
+                            message: "Stop the running profile window before deleting it.".to_string(),
+                        },
+                    );
+                }
+                return;
+            }
+            match app_state.storage.delete_profile(&id) {
+                Ok(true) => {
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: "Profile deleted.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Ok(false) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: "Profile not found.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to delete profile: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::CloneProfile { id, new_name } => {
+            match app_state.storage.clone_profile(&id, &new_name) {
+                Ok(cloned) => {
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: format!("Cloned profile as \"{}\".", cloned.name),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to clone profile: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::LaunchProfile { id } => {
+            match launch_profile_window(&id, None, target, proxy, adblock_engine, windows, app_state) {
+                Ok(_) => {
+                    broadcast_state_updates(windows, app_state);
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: err,
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::StopProfile { id } => {
+            match stop_profile_window(&id, windows, app_state) {
+                Ok(()) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: "Profile window stopped.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: err,
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::GenerateFingerprint { seed } => {
+            let eff_seed = seed.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1)
+            });
+            let fingerprint = fingerprint_core::generate_fingerprint(eff_seed);
+            if let Some(win) = windows.get(&window_id) {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::FingerprintGenerated { fingerprint },
+                );
+            }
+            return;
+        }
+        IpcCommand::CreateProfileGroup { name, color } => {
+            match app_state.storage.create_profile_group(&name, color.as_deref()) {
+                Ok(group) => {
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: format!("Created group \"{}\".", group.name),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to create group: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::DeleteProfileGroup { id } => {
+            match app_state.storage.delete_profile_group(&id) {
+                Ok(_) => {
+                    if let Ok(evt) = app_state.build_profiles_list_event() {
+                        broadcast_event(windows, &evt);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: "Profile group deleted.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to delete group: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::ListProxies => {
+            if let Some(win) = windows.get(&window_id) {
+                match app_state.storage.list_proxies_public() {
+                    Ok(proxies) => {
+                        emit_event(&win.chrome_webview, &IpcEvent::ProxiesList { proxies });
+                    }
+                    Err(err) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to list proxies: {err}"),
+                        },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::CreateProxy { name, raw_line } => {
+            match proxy_core::ProxyConfig::parse_line(&raw_line) {
+                Ok(parsed) => {
+                    match app_state.storage.create_proxy(
+                        &name,
+                        parsed.scheme.as_str(),
+                        &parsed.host,
+                        parsed.port,
+                        parsed.username.as_deref().unwrap_or(""),
+                        parsed.password.as_deref(),
+                    ) {
+                        Ok(created) => {
+                            if let Ok(proxies) = app_state.storage.list_proxies_public() {
+                                broadcast_event(windows, &IpcEvent::ProxiesList { proxies });
+                            }
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::V5ActionToast {
+                                        ok: true,
+                                        message: format!("Added proxy \"{}\".", created.name),
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::V5ActionToast {
+                                        ok: false,
+                                        message: format!("Failed to save proxy: {err}"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Invalid proxy format: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::DeleteProxy { id } => {
+            match app_state.storage.delete_proxy(&id) {
+                Ok(_) => {
+                    if let Ok(proxies) = app_state.storage.list_proxies_public() {
+                        broadcast_event(windows, &IpcEvent::ProxiesList { proxies });
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: "Proxy deleted.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to delete proxy: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::CheckProxy { id } => {
+            let secret = match app_state.storage.get_proxy_secret(&id) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ProxyChecked {
+                                proxy_id: id,
+                                ok: false,
+                                ip: None,
+                                country: None,
+                                timezone: None,
+                                latency_ms: None,
+                                error: Some("Proxy not found".to_string()),
+                            },
+                        );
+                    }
+                    return;
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ProxyChecked {
+                                proxy_id: id,
+                                ok: false,
+                                ip: None,
+                                country: None,
+                                timezone: None,
+                                latency_ms: None,
+                                error: Some(format!("Failed to decrypt proxy credentials: {err}")),
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
+            let scheme = match proxy_core::ProxyScheme::from_str(&secret.scheme) {
+                Ok(s) => s,
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ProxyChecked {
+                                proxy_id: id,
+                                ok: false,
+                                ip: None,
+                                country: None,
+                                timezone: None,
+                                latency_ms: None,
+                                error: Some(err.to_string()),
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
+            let cfg = proxy_core::ProxyConfig {
+                scheme,
+                host: secret.host,
+                port: secret.port,
+                username: if secret.username.trim().is_empty() {
+                    None
+                } else {
+                    Some(secret.username)
+                },
+                password: if secret.password.is_empty() {
+                    None
+                } else {
+                    Some(secret.password)
+                },
+            };
+            let bg_proxy = proxy.clone();
+            let bg_storage = Arc::clone(&app_state.storage);
+            app_state.sync_runtime.spawn(async move {
+                match proxy_core::check_proxy(&cfg, std::time::Duration::from_secs(15)).await {
+                    Ok(res) => {
+                        let _ = bg_storage.update_proxy_health(
+                            &id,
+                            &res.ip,
+                            &res.country,
+                            &res.timezone,
+                            Some(res.latency_ms as i64),
+                        );
+                        let _ = bg_proxy.send_event(UserEvent::ProxyCheckCompleted {
+                            window_id,
+                            proxy_id: id,
+                            ok: true,
+                            ip: Some(res.ip),
+                            country: Some(res.country),
+                            timezone: Some(res.timezone),
+                            latency_ms: Some(res.latency_ms),
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = bg_proxy.send_event(UserEvent::ProxyCheckCompleted {
+                            window_id,
+                            proxy_id: id,
+                            ok: false,
+                            ip: None,
+                            country: None,
+                            timezone: None,
+                            latency_ms: None,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            });
+            return;
+        }
+        IpcCommand::ImportProfileCookies {
+            profile_id,
+            format,
+            content,
+        } => {
+            let parsed = if format.trim().eq_ignore_ascii_case("netscape") {
+                Ok(profile_manager::parse_cookies_netscape(&content))
+            } else {
+                profile_manager::parse_cookies_json(&content)
+            };
+            let (ok, message) = match parsed {
+                Ok(cookies) if cookies.is_empty() => {
+                    (false, "No valid cookies found in input.".to_string())
+                }
+                Ok(cookies) => {
+                    if let Some(target_wid) =
+                        app_state.profile_registry.window_id_for_profile(&profile_id)
+                        && let Some(target_win) = windows.get(&target_wid)
+                        && let Some(active_tab) = target_win.tab_manager.active_tab()
+                    {
+                        match profile_manager::import_cookies_to_webview(&active_tab.webview, &cookies)
+                        {
+                            Ok(count) => (
+                                true,
+                                format!("Imported {count} cookies into running profile."),
+                            ),
+                            Err(err) => (false, format!("Cookie import failed: {err}")),
+                        }
+                    } else {
+                        (
+                            false,
+                            format!(
+                                "Parsed {} cookies, but profile must be running to import into WebView2.",
+                                cookies.len()
+                            ),
+                        )
+                    }
+                }
+                Err(err) => (false, format!("Cookie parse error: {err}")),
+            };
+            if let Some(win) = windows.get(&window_id) {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::V5ActionToast { ok, message },
+                );
+            }
+            return;
+        }
+        IpcCommand::ExportProfileBackup {
+            profile_id,
+            passphrase,
+            dest_path,
+        } => {
+            let res: Result<String, String> = (|| {
+                let profile = app_state
+                    .storage
+                    .get_profile(&profile_id)
+                    .map_err(|e| format!("Failed to load profile: {e}"))?
+                    .ok_or_else(|| "Profile not found".to_string())?;
+                let proxy_entry = if let Some(ref pid) = profile.proxy_id {
+                    app_state
+                        .storage
+                        .get_proxy_secret(pid)
+                        .map_err(|e| format!("Failed to load proxy: {e}"))?
+                        .map(|s| profile_manager::ProxyBackupEntry {
+                            name: s.name,
+                            scheme: s.scheme,
+                            host: s.host,
+                            port: s.port,
+                            username: s.username,
+                            password: s.password,
+                        })
+                } else {
+                    None
+                };
+                let payload = profile_manager::ProfileBackupPayload {
+                    version: profile_manager::PROFILE_BACKUP_VERSION,
+                    profile_name: profile.name.clone(),
+                    color: profile.color,
+                    tags: profile.tags,
+                    notes: profile.notes,
+                    fingerprint_seed: profile.fingerprint_seed,
+                    fingerprint_json: profile.fingerprint_json,
+                    proxy: proxy_entry,
+                    cookies: Vec::new(),
+                };
+                let encrypted = profile_manager::export_profile_backup(&payload, &passphrase)?;
+                let trimmed_dest = dest_path.trim();
+                if trimmed_dest.is_empty() {
+                    return Err("Destination path must not be empty".to_string());
+                }
+                std::fs::write(trimmed_dest, encrypted)
+                    .map_err(|e| format!("Failed to write backup file: {e}"))?;
+                Ok(format!("Exported \"{}\" to {trimmed_dest}.", profile.name))
+            })();
+            if let Some(win) = windows.get(&window_id) {
+                match res {
+                    Ok(message) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast { ok: true, message },
+                    ),
+                    Err(message) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast { ok: false, message },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::ImportProfileBackup {
+            src_path,
+            passphrase,
+        } => {
+            let res: Result<String, String> = (|| {
+                let trimmed_src = src_path.trim();
+                if trimmed_src.is_empty() {
+                    return Err("Source backup path must not be empty".to_string());
+                }
+                let bytes = std::fs::read(trimmed_src)
+                    .map_err(|e| format!("Failed to read backup file: {e}"))?;
+                let payload = profile_manager::import_profile_backup(&bytes, &passphrase)?;
+                let restored_proxy_id = if let Some(ref p) = payload.proxy {
+                    let created_proxy = app_state
+                        .storage
+                        .create_proxy(
+                            &p.name,
+                            &p.scheme,
+                            &p.host,
+                            p.port,
+                            &p.username,
+                            if p.password.is_empty() {
+                                None
+                            } else {
+                                Some(p.password.as_str())
+                            },
+                        )
+                        .map_err(|e| format!("Failed to restore proxy: {e}"))?;
+                    Some(created_proxy.id)
+                } else {
+                    None
+                };
+                let created = app_state
+                    .storage
+                    .create_profile(&storage::NewProfileInput {
+                        name: payload.profile_name,
+                        group_id: None,
+                        tags: payload.tags,
+                        color: Some(payload.color),
+                        notes: Some(payload.notes),
+                        proxy_id: restored_proxy_id,
+                        fingerprint_seed: Some(payload.fingerprint_seed),
+                        fingerprint_json: Some(payload.fingerprint_json),
+                        sync_enabled: false,
+                    })
+                    .map_err(|e| format!("Failed to restore profile: {e}"))?;
+                Ok(format!("Imported profile \"{}\".", created.name))
+            })();
+            if res.is_ok() {
+                if let Ok(evt) = app_state.build_profiles_list_event() {
+                    broadcast_event(windows, &evt);
+                }
+                if let Ok(proxies) = app_state.storage.list_proxies_public() {
+                    broadcast_event(windows, &IpcEvent::ProxiesList { proxies });
+                }
+            }
+            if let Some(win) = windows.get(&window_id) {
+                match res {
+                    Ok(message) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast { ok: true, message },
+                    ),
+                    Err(message) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast { ok: false, message },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::GetSyncStatus => {
+            if let Some(win) = windows.get(&window_id) {
+                let status = sync_manager::current_sync_status(
+                    &app_state.storage,
+                    app_state.sync_in_progress,
+                    app_state.sync_last_error.clone(),
+                );
+                emit_event(&win.chrome_webview, &IpcEvent::SyncStatusUpdated { status });
+            }
+            return;
+        }
+        IpcCommand::SetGoogleClientId { client_id } => {
+            let save_res = app_state.set_google_client_id(&client_id);
+            let status = sync_manager::current_sync_status(
+                &app_state.storage,
+                app_state.sync_in_progress,
+                app_state.sync_last_error.clone(),
+            );
+            broadcast_event(windows, &IpcEvent::SyncStatusUpdated { status });
+            if let Some(win) = windows.get(&window_id) {
+                match save_res {
+                    Ok(()) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast {
+                            ok: true,
+                            message: "Saved Google OAuth Client ID.".to_string(),
+                        },
+                    ),
+                    Err(err) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast {
+                            ok: false,
+                            message: format!("Failed to save Google Client ID: {err}"),
+                        },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::StartGoogleSignIn => {
+            let client_id = app_state.google_client_id.clone();
+            let bg_storage = Arc::clone(&app_state.storage);
+            let bg_proxy = proxy.clone();
+            app_state.sync_runtime.spawn(async move {
+                let result = sync_manager::run_google_sign_in(client_id, bg_storage).await;
+                let _ = bg_proxy.send_event(UserEvent::GoogleSignInCompleted { window_id, result });
+            });
+            return;
+        }
+        IpcCommand::SignOutGoogle => {
+            let bg_storage = Arc::clone(&app_state.storage);
+            let bg_proxy = proxy.clone();
+            app_state.sync_runtime.spawn(async move {
+                let result = sync_manager::run_google_sign_out(bg_storage).await;
+                let _ =
+                    bg_proxy.send_event(UserEvent::GoogleSignOutCompleted { window_id, result });
+            });
+            return;
+        }
+        IpcCommand::RunSyncNow { passphrase } => {
+            if app_state.sync_in_progress {
+                return;
+            }
+            app_state.sync_in_progress = true;
+            app_state.sync_last_error = None;
+            let status = sync_manager::current_sync_status(&app_state.storage, true, None);
+            broadcast_event(windows, &IpcEvent::SyncStatusUpdated { status });
+
+            let bg_storage = Arc::clone(&app_state.storage);
+            let client_id = app_state.google_client_id.clone();
+            let bg_proxy = proxy.clone();
+            app_state.sync_runtime.spawn(async move {
+                let result = sync_manager::run_sync_now(bg_storage, passphrase, client_id).await;
+                let _ = bg_proxy.send_event(UserEvent::SyncNowCompleted { window_id, result });
+            });
+            return;
+        }
+        IpcCommand::ListImportSources => {
+            if let Some(win) = windows.get(&window_id) {
+                let sources = sync_manager::list_browser_import_sources();
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ImportSourcesList { sources },
+                );
+            }
+            return;
+        }
+        IpcCommand::PreviewBrowserImport { profile_path } => {
+            if let Some(win) = windows.get(&window_id) {
+                match sync_manager::preview_browser_source(Path::new(&profile_path)) {
+                    Ok(preview) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportPreviewReady {
+                            preview: Some(preview),
+                            error: None,
+                        },
+                    ),
+                    Err(err) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportPreviewReady {
+                            preview: None,
+                            error: Some(err),
+                        },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::CommitBrowserImport { profile_path } => {
+            if let Some(win) = windows.get(&window_id) {
+                if win.is_incognito {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportCommitted {
+                            ok: false,
+                            result: None,
+                            error: Some("Cannot import data into a Private window.".to_string()),
+                        },
+                    );
+                    return;
+                }
+                match sync_manager::commit_browser_source(
+                    &app_state.storage,
+                    &win.profile_id,
+                    Path::new(&profile_path),
+                ) {
+                    Ok(result) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportCommitted {
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        },
+                    ),
+                    Err(err) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportCommitted {
+                            ok: false,
+                            result: None,
+                            error: Some(err),
+                        },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::ImportGoogleTakeout { json_path } => {
+            if let Some(win) = windows.get(&window_id) {
+                if win.is_incognito {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportCommitted {
+                            ok: false,
+                            result: None,
+                            error: Some("Cannot import data into a Private window.".to_string()),
+                        },
+                    );
+                    return;
+                }
+                match sync_manager::import_takeout_history_file(
+                    &app_state.storage,
+                    &win.profile_id,
+                    Path::new(&json_path),
+                ) {
+                    Ok(result) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportCommitted {
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        },
+                    ),
+                    Err(err) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ImportCommitted {
+                            ok: false,
+                            result: None,
+                            error: Some(err),
+                        },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::GetLocalApiStatus => {
+            if let Some(win) = windows.get(&window_id) {
+                let evt = app_state.build_local_api_status_event(false);
+                emit_event(&win.chrome_webview, &evt);
+            }
+            return;
+        }
+        IpcCommand::SetLocalApiConfig { enabled, port } => {
+            let res = app_state.set_local_api_config(enabled, port, proxy);
+            let status_evt = app_state.build_local_api_status_event(false);
+            broadcast_event(windows, &status_evt);
+            if let Some(win) = windows.get(&window_id) {
+                match res {
+                    Ok(()) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast {
+                            ok: true,
+                            message: if app_state.local_api_enabled {
+                                format!(
+                                    "Local API running on http://127.0.0.1:{}",
+                                    app_state.local_api_port
+                                )
+                            } else {
+                                "Local API stopped.".to_string()
+                            },
+                        },
+                    ),
+                    Err(message) => emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::V5ActionToast { ok: false, message },
+                    ),
+                }
+            }
+            return;
+        }
+        IpcCommand::RotateLocalApiToken => {
+            match app_state
+                .storage
+                .rotate_dpapi_token(local_api::LOCAL_API_TOKEN_ID)
+            {
+                Ok(_) => {
+                    if app_state.local_api_enabled {
+                        app_state.stop_local_api_server();
+                        let _ = app_state.start_local_api_server(proxy);
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        let status_evt = app_state.build_local_api_status_event(true);
+                        emit_event(&win.chrome_webview, &status_evt);
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: true,
+                                message: "Rotated Local API bearer token.".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::V5ActionToast {
+                                ok: false,
+                                message: format!("Failed to rotate token: {err}"),
+                            },
+                        );
+                    }
+                }
             }
             return;
         }
@@ -2485,6 +4075,10 @@ fn handle_ipc_command(
                     persist_window_session(active_win, app_state);
                 } else if let Some(non_incog) = windows.values().find(|w| !w.is_incognito) {
                     persist_window_session(non_incog, app_state);
+                }
+            } else if let Some(active_win) = windows.get(&window_id).filter(|w| !w.is_incognito) {
+                if let Err(err) = app_state.clear_session_tabs_for_profile(&active_win.profile_id) {
+                    eprintln!("Warning: failed to clear saved session tabs: {err}");
                 }
             } else if let Err(err) = app_state.clear_session_tabs() {
                 eprintln!("Warning: failed to clear saved session tabs: {err}");
@@ -2782,7 +4376,7 @@ fn handle_ipc_command(
         IpcCommand::ToggleBookmark => {
             toggle_active_bookmark(win, app_state);
         }
-        IpcCommand::GetBookmarks => match app_state.list_bookmarks() {
+        IpcCommand::GetBookmarks => match app_state.list_bookmarks_for_profile(&win.profile_id) {
             Ok(bookmarks) => {
                 emit_event(&win.chrome_webview, &IpcEvent::BookmarksData { bookmarks });
             }
@@ -2796,7 +4390,7 @@ fn handle_ipc_command(
             }
         },
         IpcCommand::DeleteBookmark { id } => {
-            match app_state.delete_bookmark(id) {
+            match app_state.delete_bookmark_for_profile(&win.profile_id, id) {
                 Ok(bookmarks) => {
                     emit_event(&win.chrome_webview, &IpcEvent::BookmarksData { bookmarks });
                 }
@@ -2812,7 +4406,7 @@ fn handle_ipc_command(
             emit_state_update(win, app_state);
         }
         IpcCommand::GetHistory { query, limit } => {
-            match app_state.query_history(query.as_deref(), limit) {
+            match app_state.query_history_for_profile(&win.profile_id, query.as_deref(), limit) {
                 Ok(entries) => {
                     emit_event(&win.chrome_webview, &IpcEvent::HistoryData { entries });
                 }
@@ -2826,7 +4420,7 @@ fn handle_ipc_command(
                 }
             }
         }
-        IpcCommand::ClearHistory => match app_state.clear_history() {
+        IpcCommand::ClearHistory => match app_state.clear_history_for_profile(&win.profile_id) {
             Ok(entries) => {
                 emit_event(&win.chrome_webview, &IpcEvent::HistoryData { entries });
             }
@@ -3750,6 +5344,21 @@ fn handle_ipc_command(
                 }
             }
         }
+        IpcCommand::ToggleSplitView { tab_id } => {
+            if let Err(err) = win.tab_manager.toggle_split_view(&win.window, tab_id) {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ErrorToast {
+                        message: format!("Split View failed: {err}"),
+                    },
+                );
+            }
+            emit_state_update(win, app_state);
+        }
+        IpcCommand::CloseSplitView => {
+            win.tab_manager.clear_split();
+            emit_state_update(win, app_state);
+        }
         IpcCommand::ToggleAdblock { .. }
         | IpcCommand::SetSearchEngine { .. }
         | IpcCommand::SetDownloadThreads { .. }
@@ -3758,6 +5367,38 @@ fn handle_ipc_command(
         | IpcCommand::SetFloatingVideoButton { .. }
         | IpcCommand::SetTranslateTargetLang { .. }
         | IpcCommand::SetRestoreSessionOnStartup { .. }
+        | IpcCommand::SetTabLayout { .. }
+        | IpcCommand::SetSidebarCollapsed { .. }
+        | IpcCommand::ListProfiles
+        | IpcCommand::CreateProfile { .. }
+        | IpcCommand::BatchCreateProfiles { .. }
+        | IpcCommand::UpdateProfile { .. }
+        | IpcCommand::DeleteProfile { .. }
+        | IpcCommand::CloneProfile { .. }
+        | IpcCommand::LaunchProfile { .. }
+        | IpcCommand::StopProfile { .. }
+        | IpcCommand::GenerateFingerprint { .. }
+        | IpcCommand::CreateProfileGroup { .. }
+        | IpcCommand::DeleteProfileGroup { .. }
+        | IpcCommand::ListProxies
+        | IpcCommand::CreateProxy { .. }
+        | IpcCommand::DeleteProxy { .. }
+        | IpcCommand::CheckProxy { .. }
+        | IpcCommand::ImportProfileCookies { .. }
+        | IpcCommand::ExportProfileBackup { .. }
+        | IpcCommand::ImportProfileBackup { .. }
+        | IpcCommand::GetSyncStatus
+        | IpcCommand::SetGoogleClientId { .. }
+        | IpcCommand::StartGoogleSignIn
+        | IpcCommand::SignOutGoogle
+        | IpcCommand::RunSyncNow { .. }
+        | IpcCommand::ListImportSources
+        | IpcCommand::PreviewBrowserImport { .. }
+        | IpcCommand::CommitBrowserImport { .. }
+        | IpcCommand::ImportGoogleTakeout { .. }
+        | IpcCommand::GetLocalApiStatus
+        | IpcCommand::SetLocalApiConfig { .. }
+        | IpcCommand::RotateLocalApiToken
         | IpcCommand::ShortcutAction { .. }
         | IpcCommand::ReopenClosedTab
         | IpcCommand::NewIncognitoWindow
@@ -3838,22 +5479,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app_state = AppState::new(storage, &adblock_engine);
     app_state.filters_rule_count = loaded_rule_count;
 
-    let initial_session_tabs = if app_state.restore_session_on_startup {
-        app_state.load_session_tabs().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
     let mut windows: HashMap<WindowId, BrowserWindowState> = HashMap::new();
-    spawn_browser_window(
+    launch_profile_window(
+        storage::DEFAULT_PROFILE_ID,
+        None,
         &event_loop,
         &proxy,
         &adblock_engine,
         &mut windows,
-        false,
-        &initial_session_tabs,
-        app_state.unlock_copy_default,
-    )?;
+        &mut app_state,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    if app_state.local_api_enabled
+        && let Err(err) = app_state.start_local_api_server(&proxy)
+    {
+        eprintln!("Warning: failed to auto-start local automation API: {err}");
+    }
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -3863,20 +5505,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_id, event, ..
             } => match event {
                 WindowEvent::CloseRequested => {
-                    if let Some(removed_win) = windows.remove(&window_id) {
-                        persist_window_session(&removed_win, &app_state);
-                        for (_, ctrl) in removed_win.incognito_mt_controls {
-                            ctrl.cancel();
-                        }
-                        for token in removed_win.incognito_download_tokens.into_keys() {
-                            let _ = download_manager::cancel_download(token);
-                        }
-                        for (_, torrent_id) in removed_win.incognito_torrent_ids {
-                            let _ = app_state.torrent_manager.cancel(torrent_id);
-                        }
-                        app_state.ai_manager.clear_window(window_id);
-                    }
+                    close_window_and_cleanup(window_id, &mut windows, &mut app_state);
                     if windows.is_empty() {
+                        app_state.profile_registry.shutdown_all();
+                        app_state.stop_local_api_server();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -4171,13 +5803,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .tab(tab_id)
                             .map(|t| t.title.clone())
                             .unwrap_or_else(|| url.clone());
-                        if let Err(err) =
-                            app_state.record_visit_for_window(win.is_incognito, &url, &title)
-                        {
+                        if let Err(err) = app_state.record_visit_for_profile_window(
+                            win.is_incognito,
+                            &win.profile_id,
+                            &url,
+                            &title,
+                        ) {
                             eprintln!("Warning: failed to record history visit for {url}: {err}");
                         } else if !win.is_incognito
                             && win.tab_manager.drawer_open()
-                            && let Ok(entries) = app_state.current_history_snapshot()
+                            && let Ok(entries) =
+                                app_state.current_history_snapshot_for_profile(&win.profile_id)
                         {
                             emit_event(&win.chrome_webview, &IpcEvent::HistoryData { entries });
                         }
@@ -4229,15 +5865,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .tab(tab_id)
                                     .map(|t| t.title.clone())
                                     .unwrap_or_else(|| url.clone());
-                                if let Err(err) =
-                                    app_state.record_visit_for_window(win.is_incognito, &url, &title)
-                                {
+                                if let Err(err) = app_state.record_visit_for_profile_window(
+                                    win.is_incognito,
+                                    &win.profile_id,
+                                    &url,
+                                    &title,
+                                ) {
                                     eprintln!(
                                         "Warning: failed to record SPA history visit for {url}: {err}"
                                     );
                                 } else if !win.is_incognito
                                     && win.tab_manager.drawer_open()
-                                    && let Ok(entries) = app_state.current_history_snapshot()
+                                    && let Ok(entries) = app_state
+                                        .current_history_snapshot_for_profile(&win.profile_id)
                                 {
                                     emit_event(
                                         &win.chrome_webview,
@@ -4853,6 +6493,196 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &IpcEvent::YtDlpProbeResult { url, result, error },
                         );
                     }
+                }
+                UserEvent::ProxyCheckCompleted {
+                    window_id,
+                    proxy_id,
+                    ok,
+                    ip,
+                    country,
+                    timezone,
+                    latency_ms,
+                    error,
+                } => {
+                    if let Ok(proxies) = app_state.storage.list_proxies_public() {
+                        broadcast_event(&windows, &IpcEvent::ProxiesList { proxies });
+                    }
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ProxyChecked {
+                                proxy_id,
+                                ok,
+                                ip,
+                                country,
+                                timezone,
+                                latency_ms,
+                                error,
+                            },
+                        );
+                    }
+                }
+                UserEvent::GoogleSignInCompleted { window_id, result } => match result {
+                    Ok(status) => {
+                        app_state.sync_last_error = None;
+                        broadcast_event(&windows, &IpcEvent::SyncStatusUpdated { status });
+                        if let Some(win) = windows.get(&window_id) {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::V5ActionToast {
+                                    ok: true,
+                                    message: "Signed in to Google Sync.".to_string(),
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        app_state.sync_last_error = Some(err.clone());
+                        let status = sync_manager::current_sync_status(
+                            &app_state.storage,
+                            app_state.sync_in_progress,
+                            app_state.sync_last_error.clone(),
+                        );
+                        broadcast_event(&windows, &IpcEvent::SyncStatusUpdated { status });
+                        if let Some(win) = windows.get(&window_id) {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::V5ActionToast {
+                                    ok: false,
+                                    message: err,
+                                },
+                            );
+                        }
+                    }
+                },
+                UserEvent::GoogleSignOutCompleted { window_id, result } => {
+                    app_state.sync_in_progress = false;
+                    match result {
+                        Ok(()) => {
+                            app_state.sync_last_error = None;
+                            let status =
+                                sync_manager::current_sync_status(&app_state.storage, false, None);
+                            broadcast_event(&windows, &IpcEvent::SyncStatusUpdated { status });
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::V5ActionToast {
+                                        ok: true,
+                                        message: "Signed out of Google Sync.".to_string(),
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            app_state.sync_last_error = Some(err.clone());
+                            let status = sync_manager::current_sync_status(
+                                &app_state.storage,
+                                false,
+                                Some(err.clone()),
+                            );
+                            broadcast_event(&windows, &IpcEvent::SyncStatusUpdated { status });
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::V5ActionToast {
+                                        ok: false,
+                                        message: err,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                UserEvent::SyncNowCompleted { window_id, result } => {
+                    app_state.sync_in_progress = false;
+                    match result {
+                        Ok(outcome) => {
+                            app_state.sync_last_error = None;
+                            let status =
+                                sync_manager::current_sync_status(&app_state.storage, false, None);
+                            broadcast_event(&windows, &IpcEvent::SyncStatusUpdated { status });
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::SyncCompleted {
+                                        ok: true,
+                                        outcome: Some(outcome),
+                                        error: None,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            app_state.sync_last_error = Some(err.clone());
+                            let status = sync_manager::current_sync_status(
+                                &app_state.storage,
+                                false,
+                                Some(err.clone()),
+                            );
+                            broadcast_event(&windows, &IpcEvent::SyncStatusUpdated { status });
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::SyncCompleted {
+                                        ok: false,
+                                        outcome: None,
+                                        error: Some(err),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                UserEvent::LocalApiStartProfile { profile_id, reply } => {
+                    let res = (|| {
+                        let requested_port = allocate_ephemeral_local_port()?;
+                        let (_wid, actual_port) = launch_profile_window(
+                            &profile_id,
+                            Some(requested_port),
+                            target,
+                            &proxy,
+                            &adblock_engine,
+                            &mut windows,
+                            &mut app_state,
+                        )?;
+                        let port = actual_port.unwrap_or(requested_port);
+                        Ok(local_api::ProfileLaunchInfo {
+                            profile_id: profile_id.clone(),
+                            cdp_port: port,
+                            ws_endpoint: format!("ws://127.0.0.1:{port}"),
+                            http_endpoint: format!("http://127.0.0.1:{port}"),
+                        })
+                    })();
+                    let _ = reply.send(res);
+                }
+                UserEvent::LocalApiStopProfile { profile_id, reply } => {
+                    let res = stop_profile_window(&profile_id, &mut windows, &mut app_state);
+                    let _ = reply.send(res);
+                }
+                UserEvent::LocalApiListRunning { reply } => {
+                    let list = app_state
+                        .profile_registry
+                        .list_running()
+                        .into_iter()
+                        .map(|r| {
+                            let port = r.cdp_port.unwrap_or(0);
+                            local_api::ProfileLaunchInfo {
+                                profile_id: r.profile_id,
+                                cdp_port: port,
+                                ws_endpoint: if port > 0 {
+                                    format!("ws://127.0.0.1:{port}")
+                                } else {
+                                    String::new()
+                                },
+                                http_endpoint: if port > 0 {
+                                    format!("http://127.0.0.1:{port}")
+                                } else {
+                                    String::new()
+                                },
+                            }
+                        })
+                        .collect();
+                    let _ = reply.send(list);
                 }
                 UserEvent::TorrentProgressTick => {
                     // 1. Update persistent (non-incognito) torrents
@@ -5497,7 +7327,7 @@ mod tests {
                 .find(|p| p.provider == "claude")
                 .expect("claude entry");
             assert!(claude_cfg.has_key);
-            assert_eq!(claude_cfg.masked_key, "sk-ant-••••9876");
+            assert_eq!(claude_cfg.masked_key, "sk-ant-\u{2022}\u{2022}\u{2022}\u{2022}9876");
 
             let event_json = serde_json::to_string(&IpcEvent::AiProvidersState {
                 active_provider: active_provider.clone(),
@@ -5508,7 +7338,7 @@ mod tests {
                 !event_json.contains(secret_key),
                 "AiProvidersState JSON must NEVER contain raw API key"
             );
-            assert!(event_json.contains("sk-ant-••••9876"));
+            assert!(event_json.contains("sk-ant-\u{2022}\u{2022}\u{2022}\u{2022}9876"));
 
             // Saving updated model/path on the SAME origin with None/whitespace preserves existing DPAPI key.
             let (_, same_origin_providers) = state

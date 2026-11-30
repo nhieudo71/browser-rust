@@ -64,6 +64,17 @@ cargo test --workspace
 
 > **Note:** `crates/browser-app/build.rs` automatically copies `WebView2Loader.dll` into `target\<profile>\` so `browser-app.exe` can be launched directly.
 
+## Preview a CocCoc Profile Import
+
+The read-only preview lists Chromium profiles and counts eligible HTTP(S)
+bookmarks/history. It does not write to CocCoc or BrowserRust storage.
+
+```powershell
+cargo run -p coccoc-import --example preview --offline -- "$env:LOCALAPPDATA\CocCoc\Browser\User Data"
+```
+
+Import confirmation and writing to BrowserRust storage are not implemented yet.
+
 ---
 
 ## Keyboard Shortcuts

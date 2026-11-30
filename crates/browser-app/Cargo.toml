@@ -7,10 +7,16 @@ rust-version.workspace = true
 [dependencies]
 adblock-core = { path = "../adblock-core" }
 ai-core = { path = "../ai-core" }
+coccoc-import = { path = "../coccoc-import" }
 downloader-core = { path = "../downloader-core" }
 extensions = { path = "../extensions" }
+fingerprint-core = { path = "../fingerprint-core" }
+proxy-core = { path = "../proxy-core" }
 storage = { path = "../storage" }
+sync-core = { path = "../sync-core" }
 torrent-core = { path = "../torrent-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 tao = { workspace = true }
 wry = { workspace = true }
 serde = { workspace = true }

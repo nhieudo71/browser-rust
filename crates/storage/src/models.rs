@@ -21,6 +21,30 @@ pub struct HistoryEntry {
     pub visited_at: i64,
 }
 
+/// Bookmark row eligible for explicit browser-profile import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedBookmark {
+    pub url: String,
+    pub title: String,
+}
+
+/// History row eligible for explicit browser-profile import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedHistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visited_at: i64,
+}
+
+/// Counts resulting from an idempotent profile-data import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportCounts {
+    pub bookmarks_added: usize,
+    pub bookmarks_skipped: usize,
+    pub history_added: usize,
+    pub history_skipped: usize,
+}
+
 /// Maximum number of tabs persisted for session restore on startup.
 pub const MAX_SESSION_TABS: usize = 50;
 
@@ -168,6 +192,37 @@ pub fn mask_secret_key(key: &str) -> String {
     format!("{prefix}••••{last4}")
 }
 
+/// Default profile identifier for backwards-compatible single-profile data.
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// Default accent color for newly created profiles and profile groups.
+pub const DEFAULT_PROFILE_COLOR: &str = "#6366f1";
+
+/// Default tab bar layout (`vertical` or `horizontal`).
+pub const DEFAULT_TAB_LAYOUT: &str = "vertical";
+
+/// Supported tab bar layout identifiers.
+pub const SUPPORTED_TAB_LAYOUTS: &[&str] = &["vertical", "horizontal"];
+
+/// Returns `true` if `layout` is a supported tab layout (`vertical` or `horizontal`).
+pub fn is_supported_tab_layout(layout: &str) -> bool {
+    SUPPORTED_TAB_LAYOUTS.contains(&layout)
+}
+
+/// Default port for the optional localhost automation API.
+pub const DEFAULT_LOCAL_API_PORT: u16 = 19845;
+
+/// Minimum allowed port for the localhost automation API (unprivileged ports only).
+pub const MIN_LOCAL_API_PORT: u16 = 1024;
+
+/// Maximum allowed port for the localhost automation API.
+pub const MAX_LOCAL_API_PORT: u16 = 65535;
+
+/// Clamps `port` to the safe inclusive range `1024..=65535`.
+pub fn clamp_local_api_port(port: u16) -> u16 {
+    port.clamp(MIN_LOCAL_API_PORT, MAX_LOCAL_API_PORT)
+}
+
 /// Persisted browser settings loaded from the `settings` table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserSettings {
@@ -182,6 +237,10 @@ pub struct BrowserSettings {
     pub translate_target_lang: String,
     pub active_ai_provider: String,
     pub restore_session_on_startup: bool,
+    pub tab_layout: String,
+    pub google_client_id: String,
+    pub local_api_enabled: bool,
+    pub local_api_port: u16,
 }
 
 impl Default for BrowserSettings {
@@ -198,6 +257,10 @@ impl Default for BrowserSettings {
             translate_target_lang: DEFAULT_TRANSLATE_TARGET_LANG.to_string(),
             active_ai_provider: DEFAULT_AI_PROVIDER.to_string(),
             restore_session_on_startup: true,
+            tab_layout: DEFAULT_TAB_LAYOUT.to_string(),
+            google_client_id: String::new(),
+            local_api_enabled: false,
+            local_api_port: DEFAULT_LOCAL_API_PORT,
         }
     }
 }
@@ -363,4 +426,211 @@ pub struct AiMessageRecord {
     pub role: String,
     pub content: String,
     pub created_at: String,
+}
+
+/// A persisted group/folder used to organize browser profiles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileGroup {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub created_at: i64,
+}
+
+/// UI-safe proxy configuration record (never contains plaintext or ciphertext passwords).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyPublicRecord {
+    pub id: String,
+    pub name: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+    pub last_ip: String,
+    pub last_country: String,
+    pub last_timezone: String,
+    pub last_latency_ms: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Backend-only decrypted proxy configuration record.
+///
+/// Intentionally does NOT implement `serde::Serialize` and redacts `password` in `Debug`
+/// so decrypted proxy credentials cannot be accidentally serialized to IPC or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxySecretRecord {
+    pub id: String,
+    pub name: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for ProxySecretRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxySecretRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// A persisted isolated browser profile (antidetect / multi-profile workspace).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub group_id: Option<String>,
+    pub tags: Vec<String>,
+    pub color: String,
+    pub notes: String,
+    pub proxy_id: Option<String>,
+    pub fingerprint_seed: i64,
+    pub fingerprint_json: String,
+    pub sync_enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_opened_at: Option<i64>,
+}
+
+/// Input payload for creating a new browser profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NewProfileInput {
+    pub name: String,
+    pub group_id: Option<String>,
+    pub tags: Vec<String>,
+    pub color: Option<String>,
+    pub notes: Option<String>,
+    pub proxy_id: Option<String>,
+    pub fingerprint_seed: Option<i64>,
+    pub fingerprint_json: Option<String>,
+    pub sync_enabled: bool,
+}
+
+/// Input payload for updating an existing browser profile.
+///
+/// Double-`Option` fields (`group_id`, `proxy_id`) distinguish between:
+/// - `None`: leave existing value unchanged
+/// - `Some(None)`: clear the foreign key to `NULL`
+/// - `Some(Some(id))`: set the foreign key to `id`
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateProfileInput {
+    pub name: Option<String>,
+    pub group_id: Option<Option<String>>,
+    pub tags: Option<Vec<String>>,
+    pub color: Option<String>,
+    pub notes: Option<String>,
+    pub proxy_id: Option<Option<String>>,
+    pub fingerprint_seed: Option<i64>,
+    pub fingerprint_json: Option<String>,
+    pub sync_enabled: Option<bool>,
+}
+
+/// UI-safe cloud sync account status (never contains plaintext or ciphertext OAuth tokens).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncAccountPublic {
+    pub provider: String,
+    pub email: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub has_refresh_token: bool,
+    pub has_access_token: bool,
+    pub expires_at: i64,
+    pub has_passphrase_salt: bool,
+    pub last_sync_at: i64,
+    pub updated_at: i64,
+}
+
+/// Backend-only decrypted cloud sync account credentials.
+///
+/// Intentionally does NOT implement `serde::Serialize` and redacts OAuth tokens in `Debug`
+/// so decrypted credentials cannot be accidentally serialized to IPC or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SyncAccountSecret {
+    pub provider: String,
+    pub email: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub refresh_token: String,
+    pub access_token: String,
+    pub expires_at: i64,
+    pub passphrase_salt: Option<Vec<u8>>,
+    pub last_sync_at: i64,
+    pub updated_at: i64,
+}
+
+impl fmt::Debug for SyncAccountSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncAccountSecret")
+            .field("provider", &self.provider)
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("avatar_url", &self.avatar_url)
+            .field("refresh_token", &"[REDACTED]")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("has_passphrase_salt", &self.passphrase_salt.is_some())
+            .field("last_sync_at", &self.last_sync_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Backend-only input payload for upserting a cloud sync account.
+///
+/// Secret fields (`refresh_token`, `access_token`) follow preserve-on-`None` semantics:
+/// - `Some(non_empty)`: encrypt and store
+/// - `Some("")`: clear to `NULL`
+/// - `None`: preserve existing encrypted blob on conflict
+#[derive(Clone, Default)]
+pub struct UpsertSyncAccountInput {
+    pub provider: String,
+    pub email: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub refresh_token: Option<String>,
+    pub access_token: Option<String>,
+    pub expires_at: i64,
+    pub passphrase_salt: Option<Vec<u8>>,
+    pub last_sync_at: Option<i64>,
+}
+
+impl fmt::Debug for UpsertSyncAccountInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpsertSyncAccountInput")
+            .field("provider", &self.provider)
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("avatar_url", &self.avatar_url)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("has_passphrase_salt", &self.passphrase_salt.is_some())
+            .field("last_sync_at", &self.last_sync_at)
+            .finish()
+    }
+}
+
+/// A deletion tombstone tracked for conflict-free cloud sync replication.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncTombstone {
+    pub entity_type: String,
+    pub entity_key: String,
+    pub profile_id: String,
+    pub deleted_at: i64,
 }

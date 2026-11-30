@@ -1,13 +1,18 @@
 use ai_core::DiscoveredModel;
 use downloader_core::YtDlpProbeResult;
+use fingerprint_core::FingerprintProfile;
 use serde::{Deserialize, Serialize};
 use storage::{
     AiConversationRecord, AiMessageRecord, AiProviderPublicConfig, Bookmark, DownloadEntry,
-    ExtensionRecord, HistoryEntry, SearchEngineId,
+    ExtensionRecord, HistoryEntry, ProfileGroup, ProfileRecord, ProxyPublicRecord, SearchEngineId,
 };
 use url::Url;
 
 use crate::media_sniffer::MediaItem;
+use crate::sync_manager::{
+    DiscoveredBrowserSourceView, ImportCommitResultView, ImportPreviewView, SyncOutcome,
+    SyncStatusView,
+};
 
 /// An image download request item for batch "Download All Images".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +261,141 @@ pub enum IpcCommand {
     SetRestoreSessionOnStartup {
         enabled: bool,
     },
+    // v5: Layout & Split View
+    SetTabLayout {
+        layout: String,
+    },
+    SetSidebarCollapsed {
+        collapsed: bool,
+    },
+    ToggleSplitView {
+        #[serde(default)]
+        tab_id: Option<u64>,
+    },
+    CloseSplitView,
+    // v5: Profile Manager & Proxies
+    ListProfiles,
+    CreateProfile {
+        name: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        notes: Option<String>,
+        #[serde(default)]
+        proxy_id: Option<String>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+        #[serde(default)]
+        seed: Option<u64>,
+        #[serde(default)]
+        sync_enabled: Option<bool>,
+    },
+    BatchCreateProfiles {
+        prefix: String,
+        count: usize,
+        #[serde(default)]
+        group_id: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    UpdateProfile {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        group_id: Option<Option<String>>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        notes: Option<String>,
+        #[serde(default)]
+        proxy_id: Option<Option<String>>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+        #[serde(default)]
+        fingerprint_json: Option<String>,
+        #[serde(default)]
+        sync_enabled: Option<bool>,
+    },
+    DeleteProfile {
+        id: String,
+    },
+    CloneProfile {
+        id: String,
+        new_name: String,
+    },
+    LaunchProfile {
+        id: String,
+    },
+    StopProfile {
+        id: String,
+    },
+    GenerateFingerprint {
+        #[serde(default)]
+        seed: Option<u64>,
+    },
+    CreateProfileGroup {
+        name: String,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    DeleteProfileGroup {
+        id: String,
+    },
+    ListProxies,
+    CreateProxy {
+        name: String,
+        raw_line: String,
+    },
+    DeleteProxy {
+        id: String,
+    },
+    CheckProxy {
+        id: String,
+    },
+    ImportProfileCookies {
+        profile_id: String,
+        format: String,
+        content: String,
+    },
+    ExportProfileBackup {
+        profile_id: String,
+        passphrase: String,
+        dest_path: String,
+    },
+    ImportProfileBackup {
+        src_path: String,
+        passphrase: String,
+    },
+    // v5: Google OAuth, Sync & Multi-Browser Import
+    GetSyncStatus,
+    SetGoogleClientId {
+        client_id: String,
+    },
+    StartGoogleSignIn,
+    SignOutGoogle,
+    RunSyncNow {
+        passphrase: String,
+    },
+    ListImportSources,
+    PreviewBrowserImport {
+        profile_path: String,
+    },
+    CommitBrowserImport {
+        profile_path: String,
+    },
+    ImportGoogleTakeout {
+        json_path: String,
+    },
+    // v5: Local Automation API
+    GetLocalApiStatus,
+    SetLocalApiConfig {
+        enabled: bool,
+        port: u16,
+    },
+    RotateLocalApiToken,
 }
 
 /// Restricted messages sent from Content WebViews to the Rust core.
@@ -354,10 +494,38 @@ pub struct BrowserStatePayload {
     pub active_ai_model: String,
     #[serde(default = "default_true")]
     pub restore_session_on_startup: bool,
+    #[serde(default = "default_tab_layout")]
+    pub tab_layout: String,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
+    #[serde(default = "default_profile_name")]
+    pub profile_name: String,
+    #[serde(default = "default_profile_color")]
+    pub profile_color: String,
+    #[serde(default)]
+    pub split_tab_id: Option<u64>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_tab_layout() -> String {
+    storage::DEFAULT_TAB_LAYOUT.to_string()
+}
+
+fn default_profile_id() -> String {
+    storage::DEFAULT_PROFILE_ID.to_string()
+}
+
+fn default_profile_name() -> String {
+    "Default".to_string()
+}
+
+fn default_profile_color() -> String {
+    storage::DEFAULT_PROFILE_COLOR.to_string()
 }
 
 /// Events pushed from the Rust core to the Top Chrome UI.
@@ -433,6 +601,58 @@ pub enum IpcEvent {
     },
     PrefillTorrentSource {
         source: String,
+    },
+    // v5: Profile Manager, Proxies, Sync, Import & Local API
+    ProfilesList {
+        profiles: Vec<ProfileRecord>,
+        groups: Vec<ProfileGroup>,
+        running_ids: Vec<String>,
+    },
+    ProxiesList {
+        proxies: Vec<ProxyPublicRecord>,
+    },
+    ProxyChecked {
+        proxy_id: String,
+        ok: bool,
+        ip: Option<String>,
+        country: Option<String>,
+        timezone: Option<String>,
+        latency_ms: Option<u64>,
+        error: Option<String>,
+    },
+    FingerprintGenerated {
+        fingerprint: FingerprintProfile,
+    },
+    SyncStatusUpdated {
+        status: SyncStatusView,
+    },
+    SyncCompleted {
+        ok: bool,
+        outcome: Option<SyncOutcome>,
+        error: Option<String>,
+    },
+    ImportSourcesList {
+        sources: Vec<DiscoveredBrowserSourceView>,
+    },
+    ImportPreviewReady {
+        preview: Option<ImportPreviewView>,
+        error: Option<String>,
+    },
+    ImportCommitted {
+        ok: bool,
+        result: Option<ImportCommitResultView>,
+        error: Option<String>,
+    },
+    LocalApiStatus {
+        enabled: bool,
+        port: u16,
+        running: bool,
+        token_masked: String,
+        token_full: Option<String>,
+    },
+    V5ActionToast {
+        ok: bool,
+        message: String,
     },
 }
 
@@ -696,6 +916,35 @@ mod tests {
                     query: "rust async".to_string(),
                 },
             ),
+            (
+                r#"{"type":"SetTabLayout","payload":{"layout":"vertical"}}"#,
+                IpcCommand::SetTabLayout {
+                    layout: "vertical".to_string(),
+                },
+            ),
+            (
+                r#"{"type":"SetSidebarCollapsed","payload":{"collapsed":true}}"#,
+                IpcCommand::SetSidebarCollapsed { collapsed: true },
+            ),
+            (
+                r#"{"type":"ToggleSplitView","payload":{"tab_id":2}}"#,
+                IpcCommand::ToggleSplitView { tab_id: Some(2) },
+            ),
+            (r#"{"type":"CloseSplitView"}"#, IpcCommand::CloseSplitView),
+            (r#"{"type":"ListProfiles"}"#, IpcCommand::ListProfiles),
+            (r#"{"type":"ListProxies"}"#, IpcCommand::ListProxies),
+            (r#"{"type":"GetSyncStatus"}"#, IpcCommand::GetSyncStatus),
+            (
+                r#"{"type":"SetLocalApiConfig","payload":{"enabled":true,"port":19845}}"#,
+                IpcCommand::SetLocalApiConfig {
+                    enabled: true,
+                    port: 19845,
+                },
+            ),
+            (
+                r#"{"type":"RotateLocalApiToken"}"#,
+                IpcCommand::RotateLocalApiToken,
+            ),
         ];
 
         for (raw_json, expected) in cases {
@@ -749,6 +998,12 @@ mod tests {
             active_ai_provider: "gemini".to_string(),
             active_ai_model: "gemini-2.5-flash".to_string(),
             restore_session_on_startup: true,
+            tab_layout: "vertical".to_string(),
+            sidebar_collapsed: false,
+            profile_id: "default".to_string(),
+            profile_name: "Default".to_string(),
+            profile_color: "#3b82f6".to_string(),
+            split_tab_id: None,
         });
 
         let bookmarks_event = IpcEvent::BookmarksData {

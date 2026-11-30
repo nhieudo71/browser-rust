@@ -7,6 +7,10 @@ members = [
     "crates/extensions",
     "crates/downloader-core",
     "crates/torrent-core",
+    "crates/fingerprint-core",
+    "crates/proxy-core",
+    "crates/sync-core",
+    "crates/coccoc-import",
     "crates/browser-app",
 ]
 

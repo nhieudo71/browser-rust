@@ -46,6 +46,9 @@ use crate::translator::{
 
 pub const DEFAULT_NEW_TAB_URL: &str = "about:blank";
 pub const CHROME_HEIGHT: f64 = 76.0;
+pub const VERTICAL_TOP_HEIGHT: f64 = 44.0;
+pub const SIDEBAR_WIDTH_EXPANDED: f64 = 240.0;
+pub const SIDEBAR_WIDTH_COLLAPSED: f64 = 56.0;
 pub const FIND_BAR_HEIGHT: f64 = 40.0;
 pub const MAX_CLOSED_TABS: usize = 25;
 pub const ZOOM_STEPS: &[f64] = &[0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
@@ -778,6 +781,40 @@ pub enum UserEvent {
         result: Option<YtDlpProbeResult>,
         error: Option<String>,
     },
+    // v5 async completions & Local API bridge
+    ProxyCheckCompleted {
+        window_id: WindowId,
+        proxy_id: String,
+        ok: bool,
+        ip: Option<String>,
+        country: Option<String>,
+        timezone: Option<String>,
+        latency_ms: Option<u64>,
+        error: Option<String>,
+    },
+    GoogleSignInCompleted {
+        window_id: WindowId,
+        result: Result<crate::sync_manager::SyncStatusView, String>,
+    },
+    GoogleSignOutCompleted {
+        window_id: WindowId,
+        result: Result<(), String>,
+    },
+    SyncNowCompleted {
+        window_id: WindowId,
+        result: Result<crate::sync_manager::SyncOutcome, String>,
+    },
+    LocalApiStartProfile {
+        profile_id: String,
+        reply: std::sync::mpsc::Sender<Result<crate::local_api::ProfileLaunchInfo, String>>,
+    },
+    LocalApiStopProfile {
+        profile_id: String,
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    LocalApiListRunning {
+        reply: std::sync::mpsc::Sender<Vec<crate::local_api::ProfileLaunchInfo>>,
+    },
 }
 
 /// Entry stored in the LIFO closed-tabs stack for `Ctrl+Shift+T` (`ReopenClosedTab`).
@@ -926,10 +963,17 @@ impl Tab {
     }
 }
 
-/// Computes `(chrome_rect, content_rect)` in logical pixels, collapsing Top Chrome when `html5_fullscreen` is `true`.
-pub fn compute_layout_rects_with_fullscreen(
+/// Computes `(chrome_rect, content_rect)` in logical pixels for BrowserRust v5 layouts:
+/// - `"horizontal"`: top bar `76.0` (+ find bar / drawer), sidebar `0.0`, chrome covers `(0, 0, W, chrome_h)`.
+/// - `"vertical"` (default): top bar `44.0` (+ find bar / drawer), left sidebar `240.0` (or `56.0` when collapsed),
+///   chrome covers `(0, 0, W, H)` underneath and content sits at `(sidebar_w, top_h, W - sidebar_w, H - top_h)`.
+/// - `html5_fullscreen == true`: chrome collapses to `(0, 0, W, 0)` and content fills `(0, 0, W, H)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_v5_layout_rects(
     window_width: f64,
     window_height: f64,
+    tab_layout: &str,
+    sidebar_collapsed: bool,
     drawer_open: bool,
     drawer_height: u32,
     find_bar_open: bool,
@@ -949,26 +993,139 @@ pub fn compute_layout_rects_with_fullscreen(
         return (chrome_rect, content_rect);
     }
 
-    let base_chrome = CHROME_HEIGHT + if find_bar_open { FIND_BAR_HEIGHT } else { 0.0 };
-    let available_for_drawer = (h - base_chrome).max(0.0);
+    if tab_layout.trim().eq_ignore_ascii_case("horizontal") {
+        let base_chrome = CHROME_HEIGHT + if find_bar_open { FIND_BAR_HEIGHT } else { 0.0 };
+        let available_for_drawer = (h - base_chrome).max(0.0);
+        let effective_drawer = if drawer_open {
+            (drawer_height as f64).min(available_for_drawer)
+        } else {
+            0.0
+        };
+        let chrome_h = (base_chrome + effective_drawer).min(h);
+        let content_h = (h - chrome_h).max(0.0);
+
+        let chrome_rect = Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(w, chrome_h).into(),
+        };
+        let content_rect = Rect {
+            position: LogicalPosition::new(0.0, chrome_h).into(),
+            size: LogicalSize::new(w, content_h).into(),
+        };
+        return (chrome_rect, content_rect);
+    }
+
+    // Default: "vertical" layout (sidebar on left + slim top bar, chrome WebView spans full window underneath)
+    let sidebar_w = if sidebar_collapsed {
+        SIDEBAR_WIDTH_COLLAPSED
+    } else {
+        SIDEBAR_WIDTH_EXPANDED
+    }
+    .min(w);
+    let base_top = VERTICAL_TOP_HEIGHT + if find_bar_open { FIND_BAR_HEIGHT } else { 0.0 };
+    let available_for_drawer = (h - base_top).max(0.0);
     let effective_drawer = if drawer_open {
         (drawer_height as f64).min(available_for_drawer)
     } else {
         0.0
     };
-    let chrome_h = (base_chrome + effective_drawer).min(h);
-    let content_h = (h - chrome_h).max(0.0);
+    let top_h = (base_top + effective_drawer).min(h);
+    let content_w = (w - sidebar_w).max(0.0);
+    let content_h = (h - top_h).max(0.0);
 
     let chrome_rect = Rect {
         position: LogicalPosition::new(0.0, 0.0).into(),
-        size: LogicalSize::new(w, chrome_h).into(),
+        size: LogicalSize::new(w, h).into(),
     };
     let content_rect = Rect {
-        position: LogicalPosition::new(0.0, chrome_h).into(),
-        size: LogicalSize::new(w, content_h).into(),
+        position: LogicalPosition::new(sidebar_w, top_h).into(),
+        size: LogicalSize::new(content_w, content_h).into(),
     };
     (chrome_rect, content_rect)
 }
+
+/// Splits a logical `content_rect` into `(left_rect, right_rect)` with a 4px center divider gap:
+/// - Left pane: `(cx, cy, cw / 2 - 2, ch)`
+/// - Right pane: `(cx + cw / 2 + 2, cy, cw - cw / 2 - 2, ch)`
+pub fn compute_split_content_rects(content_rect: Rect) -> (Rect, Rect) {
+    let pos = content_rect.position.to_logical::<f64>(1.0);
+    let size = content_rect.size.to_logical::<f64>(1.0);
+    let cx = pos.x;
+    let cy = pos.y;
+    let cw = size.width.max(0.0);
+    let ch = size.height.max(0.0);
+
+    let half = cw / 2.0;
+    let left_w = (half - 2.0).max(0.0);
+    let right_x = cx + half + 2.0;
+    let right_w = (cw - half - 2.0).max(0.0);
+
+    let left = Rect {
+        position: LogicalPosition::new(cx, cy).into(),
+        size: LogicalSize::new(left_w, ch).into(),
+    };
+    let right = Rect {
+        position: LogicalPosition::new(right_x, cy).into(),
+        size: LogicalSize::new(right_w, ch).into(),
+    };
+    (left, right)
+}
+
+/// Computes `(chrome_rect, content_rect)` in logical pixels, collapsing Top Chrome when `html5_fullscreen` is `true`.
+pub fn compute_layout_rects_with_fullscreen(
+    window_width: f64,
+    window_height: f64,
+    drawer_open: bool,
+    drawer_height: u32,
+    find_bar_open: bool,
+    html5_fullscreen: bool,
+) -> (Rect, Rect) {
+    compute_v5_layout_rects(
+        window_width,
+        window_height,
+        "horizontal",
+        false,
+        drawer_open,
+        drawer_height,
+        find_bar_open,
+        html5_fullscreen,
+    )
+}
+
+/// Places the Chrome WebView child HWND at the bottom of the window's child z-order on Windows
+/// so Content WebViews render cleanly on top of the full-window vertical-sidebar Chrome WebView.
+#[cfg(target_os = "windows")]
+pub fn send_chrome_webview_to_bottom(chrome_webview: &WebView, window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetParent, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let top_hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    let controller = chrome_webview.controller();
+    let mut ctrl_parent = HWND::default();
+    if unsafe { controller.ParentWindow(&mut ctrl_parent) }.is_ok()
+        && !ctrl_parent.0.is_null()
+        && ctrl_parent != top_hwnd
+        && unsafe { GetParent(ctrl_parent) } == Ok(top_hwnd)
+    {
+        let _ = unsafe {
+            SetWindowPos(
+                ctrl_parent,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn send_chrome_webview_to_bottom(_chrome_webview: &WebView, _window: &Window) {}
 
 /// Computes `(chrome_rect, content_rect)` in logical pixels for the 2-layer WebView layout.
 #[allow(dead_code)]
@@ -1031,10 +1188,89 @@ fn sync_webview_history_flags(tab: &mut Tab) {
     }
 }
 
+/// Profile and layout configuration passed when constructing a [`TabManager`] for a browser window.
+#[derive(Debug, Clone)]
+pub struct TabManagerProfileConfig {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub profile_color: String,
+    pub profile_data_dir: Option<PathBuf>,
+    pub fingerprint: Option<fingerprint_core::FingerprintProfile>,
+    pub browser_args: String,
+    pub tab_layout: String,
+    pub sidebar_collapsed: bool,
+}
+
+impl Default for TabManagerProfileConfig {
+    fn default() -> Self {
+        Self {
+            profile_id: storage::DEFAULT_PROFILE_ID.to_string(),
+            profile_name: "Default".to_string(),
+            profile_color: storage::DEFAULT_PROFILE_COLOR.to_string(),
+            profile_data_dir: None,
+            fingerprint: None,
+            browser_args: String::new(),
+            tab_layout: storage::DEFAULT_TAB_LAYOUT.to_string(),
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+/// RAII guard that temporarily sets `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` around
+/// `WebViewBuilder` creation and restores the previous environment variable on drop.
+struct ScopedBrowserArgsEnv {
+    prev: Option<std::ffi::OsString>,
+    active: bool,
+}
+
+impl ScopedBrowserArgsEnv {
+    fn enter(args: &str) -> Self {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            return Self {
+                prev: None,
+                active: false,
+            };
+        }
+        let prev = std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        // SAFETY: Called only on the main UI event-loop thread around WebView2 creation.
+        unsafe {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", trimmed);
+        }
+        Self { prev, active: true }
+    }
+}
+
+impl Drop for ScopedBrowserArgsEnv {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // SAFETY: Restores the previous environment value on the main UI thread.
+        unsafe {
+            match self.prev.take() {
+                Some(v) => std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", v),
+                None => std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+            }
+        }
+    }
+}
+
 /// Manages the lifecycle, visibility, and bounds of all Content WebView tabs.
 pub struct TabManager {
     window_id: WindowId,
     is_incognito: bool,
+    #[allow(dead_code)]
+    profile_id: String,
+    #[allow(dead_code)]
+    profile_name: String,
+    #[allow(dead_code)]
+    profile_color: String,
+    fingerprint: Option<fingerprint_core::FingerprintProfile>,
+    browser_args: String,
+    tab_layout: String,
+    sidebar_collapsed: bool,
+    split_tab_id: Option<u64>,
     tabs: HashMap<u64, Tab>,
     tab_order: Vec<u64>,
     closed_tabs: ClosedTabStack,
@@ -1053,6 +1289,7 @@ pub struct TabManager {
 
 impl TabManager {
     /// Initializes `TabManager` from restored `initial_tabs` or one initial visible tab.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &Window,
         window_size: LogicalSize<f64>,
@@ -1062,17 +1299,28 @@ impl TabManager {
         initial_url: Option<&str>,
         initial_tabs: &[SessionTab],
         default_unlock_copy: bool,
+        profile_cfg: TabManagerProfileConfig,
     ) -> wry::Result<Self> {
         let web_context = if is_incognito {
             WebContext::new(None)
         } else {
-            let profile_dir = default_webview_profile_dir();
+            let profile_dir = profile_cfg
+                .profile_data_dir
+                .unwrap_or_else(default_webview_profile_dir);
             let _ = std::fs::create_dir_all(&profile_dir);
             WebContext::new(Some(profile_dir))
         };
         let mut manager = Self {
             window_id: window.id(),
             is_incognito,
+            profile_id: profile_cfg.profile_id,
+            profile_name: profile_cfg.profile_name,
+            profile_color: profile_cfg.profile_color,
+            fingerprint: profile_cfg.fingerprint,
+            browser_args: profile_cfg.browser_args,
+            tab_layout: profile_cfg.tab_layout,
+            sidebar_collapsed: profile_cfg.sidebar_collapsed,
+            split_tab_id: None,
             tabs: HashMap::new(),
             tab_order: Vec::new(),
             closed_tabs: ClosedTabStack::default(),
@@ -1205,9 +1453,11 @@ impl TabManager {
     }
 
     pub fn chrome_rect(&self) -> Rect {
-        compute_layout_rects_with_fullscreen(
+        compute_v5_layout_rects(
             self.window_size.width,
             self.window_size.height,
+            &self.tab_layout,
+            self.sidebar_collapsed,
             self.drawer_open,
             self.drawer_height,
             self.find_bar_open,
@@ -1217,15 +1467,165 @@ impl TabManager {
     }
 
     pub fn content_rect(&self) -> Rect {
-        compute_layout_rects_with_fullscreen(
+        compute_v5_layout_rects(
             self.window_size.width,
             self.window_size.height,
+            &self.tab_layout,
+            self.sidebar_collapsed,
             self.drawer_open,
             self.drawer_height,
             self.find_bar_open,
             self.html5_fullscreen_active(),
         )
         .1
+    }
+
+    #[allow(dead_code)]
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
+    #[allow(dead_code)]
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    #[allow(dead_code)]
+    pub fn profile_color(&self) -> &str {
+        &self.profile_color
+    }
+
+    pub fn tab_layout(&self) -> &str {
+        &self.tab_layout
+    }
+
+    pub fn set_tab_layout(&mut self, layout: &str) {
+        let normalized = if layout.trim().eq_ignore_ascii_case("horizontal") {
+            "horizontal"
+        } else {
+            "vertical"
+        };
+        if self.tab_layout != normalized {
+            self.tab_layout = normalized.to_string();
+        }
+        self.sync_visible_tab_bounds();
+    }
+
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.sidebar_collapsed = collapsed;
+        self.sync_visible_tab_bounds();
+    }
+
+    pub fn split_tab_id(&self) -> Option<u64> {
+        self.split_tab_id
+    }
+
+    pub fn set_split_tab(&mut self, tab_id: Option<u64>) -> bool {
+        match tab_id {
+            None => {
+                self.clear_split();
+                true
+            }
+            Some(sid) => {
+                if sid == self.active_tab_id || !self.tabs.contains_key(&sid) {
+                    return false;
+                }
+                self.split_tab_id = Some(sid);
+                self.sync_visible_tab_bounds();
+                true
+            }
+        }
+    }
+
+    pub fn clear_split(&mut self) {
+        if self.split_tab_id.take().is_some() {
+            self.sync_visible_tab_bounds();
+        }
+    }
+
+    pub fn toggle_split_view(
+        &mut self,
+        window: &Window,
+        tab_id: Option<u64>,
+    ) -> wry::Result<Option<u64>> {
+        if let Some(sid) = tab_id {
+            if self.split_tab_id == Some(sid) {
+                self.clear_split();
+                return Ok(None);
+            }
+            if sid != self.active_tab_id && self.tabs.contains_key(&sid) {
+                self.set_split_tab(Some(sid));
+            }
+            return Ok(self.split_tab_id);
+        }
+
+        if self.split_tab_id.is_some() {
+            self.clear_split();
+            return Ok(None);
+        }
+
+        if let Some(other_id) = self
+            .tab_order
+            .iter()
+            .copied()
+            .find(|&id| id != self.active_tab_id && self.tabs.contains_key(&id))
+        {
+            self.set_split_tab(Some(other_id));
+            return Ok(self.split_tab_id);
+        }
+
+        // Only 1 tab open: create a companion tab and keep the original tab on the left.
+        let orig_active = self.active_tab_id;
+        let new_id = self.create_tab(window, None)?;
+        self.active_tab_id = orig_active;
+        self.split_tab_id = Some(new_id);
+        self.sync_visible_tab_bounds();
+        Ok(self.split_tab_id)
+    }
+
+    /// Synchronizes bounds and visibility for the active tab (and split tab if Split View is active).
+    pub fn sync_visible_tab_bounds(&mut self) {
+        let content_rect = self.content_rect();
+        let active_id = self.active_tab_id;
+        let is_fs = self.html5_fullscreen_active();
+
+        let valid_split = if is_fs {
+            None
+        } else {
+            self.split_tab_id
+                .filter(|&sid| sid != active_id && self.tabs.contains_key(&sid))
+        };
+        if !is_fs && self.split_tab_id.is_some() && valid_split.is_none() {
+            self.split_tab_id = None;
+        }
+
+        if let Some(split_id) = valid_split {
+            let (left_rect, right_rect) = compute_split_content_rects(content_rect);
+            for (&id, tab) in &self.tabs {
+                if id == active_id {
+                    let _ = tab.webview.set_bounds(left_rect);
+                    let _ = tab.webview.set_visible(true);
+                } else if id == split_id {
+                    let _ = tab.webview.set_bounds(right_rect);
+                    let _ = tab.webview.set_visible(true);
+                } else {
+                    let _ = tab.webview.set_visible(false);
+                }
+            }
+        } else {
+            for (&id, tab) in &self.tabs {
+                if id == active_id {
+                    let _ = tab.webview.set_bounds(content_rect);
+                    let _ = tab.webview.set_visible(true);
+                } else {
+                    let _ = tab.webview.set_visible(false);
+                }
+            }
+        }
     }
 
     /// Creates a new tab, hides the previously active tab, and makes the new tab active.
@@ -1264,14 +1664,21 @@ impl TabManager {
             WebViewBuilder::new_with_web_context(&mut self.web_context)
         };
 
-        let builder = builder
+        let mut builder = builder
             .with_url(&target_url)
             .with_bounds(bounds)
             .with_visible(true)
             .with_autoplay(true)
             .with_initialization_script(CONTENT_FIND_IN_PAGE_INIT_JS)
             .with_initialization_script(CONTENT_MEDIA_HOOK_INIT_JS)
-            .with_initialization_script(CONTENT_TRANSLATE_INIT_JS)
+            .with_initialization_script(CONTENT_TRANSLATE_INIT_JS);
+
+        if let Some(ref fp) = self.fingerprint {
+            let fp_script = fingerprint_core::build_init_script(fp);
+            builder = builder.with_initialization_script(&fp_script);
+        }
+
+        let builder = builder
             .with_ipc_handler(move |request| {
                 let source_url = request.uri().to_string();
                 if let Ok(msg) = serde_json::from_str::<ContentIpcMessage>(request.body()) {
@@ -1348,7 +1755,14 @@ impl TabManager {
                 NewWindowResponse::Deny
             });
 
-        let webview = builder.build_as_child(window)?;
+        let webview = {
+            let _env_guard = ScopedBrowserArgsEnv::enter(&self.browser_args);
+            builder.build_as_child(window)?
+        };
+
+        if let Some(ref fp) = self.fingerprint {
+            crate::profile_manager::apply_cdp_fingerprint(&webview, fp);
+        }
 
         let shared_url = Arc::new(RwLock::new(target_url.clone()));
         if let Err(err) = attach_adblock_interceptor(
@@ -1441,6 +1855,7 @@ impl TabManager {
         self.tabs.insert(tab_id, tab);
         self.tab_order.push(tab_id);
         self.active_tab_id = tab_id;
+        self.sync_visible_tab_bounds();
         Ok(tab_id)
     }
 
@@ -1460,7 +1875,10 @@ impl TabManager {
                     "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }",
                 );
             }
-            let _ = prev.webview.set_visible(false);
+        }
+
+        if self.split_tab_id == Some(tab_id) {
+            self.split_tab_id = None;
         }
 
         self.active_tab_id = tab_id;
@@ -1471,12 +1889,7 @@ impl TabManager {
         self.html5_fullscreen_active
             .store(next_fs, Ordering::Relaxed);
 
-        let rect = self.content_rect();
-        if let Some(next) = self.tabs.get(&tab_id) {
-            let _ = next.webview.set_bounds(rect);
-            let _ = next.webview.set_visible(true);
-        }
-
+        self.sync_visible_tab_bounds();
         true
     }
 
@@ -1489,6 +1902,9 @@ impl TabManager {
         self.tab_order.remove(pos);
         if let Some(removed) = self.tabs.remove(&tab_id) {
             self.closed_tabs.push(removed.url, removed.title);
+        }
+        if self.split_tab_id == Some(tab_id) {
+            self.split_tab_id = None;
         }
 
         if self.tab_order.is_empty() {
@@ -1507,13 +1923,9 @@ impl TabManager {
                 .is_some_and(|t| t.is_html5_fullscreen);
             self.html5_fullscreen_active
                 .store(next_fs, Ordering::Relaxed);
-            let rect = self.content_rect();
-            if let Some(next_tab) = self.tabs.get(&next_id) {
-                let _ = next_tab.webview.set_bounds(rect);
-                let _ = next_tab.webview.set_visible(true);
-            }
         }
 
+        self.sync_visible_tab_bounds();
         Ok(())
     }
 
@@ -1561,7 +1973,7 @@ impl TabManager {
         self.switch_tab(target_id)
     }
 
-    /// Updates stored window/drawer dimensions and resizes the active Content WebView.
+    /// Updates stored window/drawer dimensions and resizes the active (and split) Content WebView(s).
     pub fn resize_all(
         &mut self,
         window_width: f64,
@@ -1572,11 +1984,7 @@ impl TabManager {
         self.window_size = LogicalSize::new(window_width, window_height);
         self.drawer_open = drawer_open;
         self.drawer_height = drawer_height;
-
-        let rect = self.content_rect();
-        if let Some(active) = self.tabs.get(&self.active_tab_id) {
-            let _ = active.webview.set_bounds(rect);
-        }
+        self.sync_visible_tab_bounds();
     }
 
     pub fn window_size(&self) -> LogicalSize<f64> {
@@ -1595,16 +2003,13 @@ impl TabManager {
         self.find_bar_open
     }
 
-    /// Updates `find_bar_open` and resizes the active Content WebView to match the new Chrome height.
+    /// Updates `find_bar_open` and resizes the active (and split) Content WebView(s) to match the new Chrome height.
     pub fn set_find_bar_open(&mut self, open: bool) {
         if self.find_bar_open == open {
             return;
         }
         self.find_bar_open = open;
-        let rect = self.content_rect();
-        if let Some(active) = self.tabs.get(&self.active_tab_id) {
-            let _ = active.webview.set_bounds(rect);
-        }
+        self.sync_visible_tab_bounds();
     }
 
     /// Steps or resets zoom on the active tab via `wry::WebView::zoom`.
@@ -2460,5 +2865,45 @@ mod tests {
         assert!(!is_restorable_session_url("blob:https://example.com/1234"));
         assert!(!is_restorable_session_url("magnet:?xt=urn:btih:abcdef"));
         assert!(!is_restorable_session_url("https://"));
+    }
+
+    #[test]
+    fn v5_layout_vertical_expanded_collapsed_horizontal_and_split_view() {
+        // 1. Vertical layout (default, sidebar expanded = 240px, top bar = 44px)
+        let (chrome_v, content_v) =
+            compute_v5_layout_rects(1280.0, 800.0, "vertical", false, false, 0, false, false);
+        assert_eq!(chrome_v.position, LogicalPosition::new(0.0, 0.0).into());
+        assert_eq!(chrome_v.size, LogicalSize::new(1280.0, 800.0).into());
+        assert_eq!(content_v.position, LogicalPosition::new(240.0, 44.0).into());
+        assert_eq!(content_v.size, LogicalSize::new(1040.0, 756.0).into());
+
+        // 2. Vertical layout with collapsed sidebar (56px) + find bar (40px)
+        let (chrome_vc, content_vc) =
+            compute_v5_layout_rects(1280.0, 800.0, "vertical", true, false, 0, true, false);
+        assert_eq!(chrome_vc.size, LogicalSize::new(1280.0, 800.0).into());
+        assert_eq!(content_vc.position, LogicalPosition::new(56.0, 84.0).into());
+        assert_eq!(content_vc.size, LogicalSize::new(1224.0, 716.0).into());
+
+        // 3. Horizontal layout (top bar = 76px, sidebar = 0px)
+        let (chrome_h, content_h) =
+            compute_v5_layout_rects(1280.0, 800.0, "horizontal", false, false, 0, false, false);
+        assert_eq!(chrome_h.position, LogicalPosition::new(0.0, 0.0).into());
+        assert_eq!(chrome_h.size, LogicalSize::new(1280.0, 76.0).into());
+        assert_eq!(content_h.position, LogicalPosition::new(0.0, 76.0).into());
+        assert_eq!(content_h.size, LogicalSize::new(1280.0, 724.0).into());
+
+        // 4. Split view halves from vertical content rect (240, 44, 1040, 756)
+        let (left, right) = compute_split_content_rects(content_v);
+        assert_eq!(left.position, LogicalPosition::new(240.0, 44.0).into());
+        assert_eq!(left.size, LogicalSize::new(518.0, 756.0).into());
+        assert_eq!(right.position, LogicalPosition::new(762.0, 44.0).into());
+        assert_eq!(right.size, LogicalSize::new(518.0, 756.0).into());
+
+        // 5. Video fullscreen collapses chrome in vertical mode too
+        let (chrome_fs, content_fs) =
+            compute_v5_layout_rects(1920.0, 1080.0, "vertical", false, true, 360, true, true);
+        assert_eq!(chrome_fs.size, LogicalSize::new(1920.0, 0.0).into());
+        assert_eq!(content_fs.position, LogicalPosition::new(0.0, 0.0).into());
+        assert_eq!(content_fs.size, LogicalSize::new(1920.0, 1080.0).into());
     }
 }

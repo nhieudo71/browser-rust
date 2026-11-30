@@ -4,8 +4,11 @@ pub mod crypto;
 pub mod models;
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,13 +18,20 @@ use thiserror::Error;
 pub use models::{
     AiConversationRecord, AiMessageRecord, AiProviderPublicConfig, AiProviderSecretConfig,
     Bookmark, BrowserSettings, DEFAULT_AI_PROVIDER, DEFAULT_DOWNLOAD_THREADS,
-    DEFAULT_MIN_IMAGE_BYTES, DEFAULT_TRANSLATE_TARGET_LANG, DownloadEntry, DownloadState,
-    ExtensionKind, ExtensionRecord, HistoryEntry, MAX_DOWNLOAD_THREADS, MAX_MIN_IMAGE_BYTES,
-    MAX_SESSION_TABS, MIN_DOWNLOAD_THREADS, SUPPORTED_AI_PROVIDERS, SUPPORTED_TRANSLATE_LANGS,
-    SearchEngineId, SessionTab, clamp_download_threads, clamp_min_image_bytes,
-    default_ai_provider_base_url, is_supported_ai_provider, is_supported_translate_lang,
-    mask_secret_key,
+    DEFAULT_LOCAL_API_PORT, DEFAULT_MIN_IMAGE_BYTES, DEFAULT_PROFILE_COLOR, DEFAULT_PROFILE_ID,
+    DEFAULT_TAB_LAYOUT, DEFAULT_TRANSLATE_TARGET_LANG, DownloadEntry, DownloadState,
+    ExtensionKind, ExtensionRecord, HistoryEntry, ImportCounts, ImportedBookmark,
+    ImportedHistoryEntry, MAX_DOWNLOAD_THREADS, MAX_LOCAL_API_PORT, MAX_MIN_IMAGE_BYTES,
+    MAX_SESSION_TABS, MIN_DOWNLOAD_THREADS, MIN_LOCAL_API_PORT, NewProfileInput, ProfileGroup,
+    ProfileRecord, ProxyPublicRecord, ProxySecretRecord, SUPPORTED_AI_PROVIDERS,
+    SUPPORTED_TAB_LAYOUTS, SUPPORTED_TRANSLATE_LANGS, SearchEngineId, SessionTab,
+    SyncAccountPublic, SyncAccountSecret, SyncTombstone, UpdateProfileInput,
+    UpsertSyncAccountInput, clamp_download_threads, clamp_local_api_port, clamp_min_image_bytes,
+    default_ai_provider_base_url, is_supported_ai_provider, is_supported_tab_layout,
+    is_supported_translate_lang, mask_secret_key,
 };
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -29,16 +39,19 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS bookmarks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    url        TEXT NOT NULL UNIQUE,
+    url        TEXT NOT NULL,
     title      TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    profile_id TEXT NOT NULL DEFAULT 'default',
+    UNIQUE(profile_id, url)
 );
 
 CREATE TABLE IF NOT EXISTS history (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     url        TEXT NOT NULL,
     title      TEXT NOT NULL,
-    visited_at INTEGER NOT NULL
+    visited_at INTEGER NOT NULL,
+    profile_id TEXT NOT NULL DEFAULT 'default'
 );
 
 CREATE INDEX IF NOT EXISTS idx_history_visited_at
@@ -74,6 +87,10 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('floating_video_button', 'tr
 INSERT OR IGNORE INTO settings (key, value) VALUES ('translate_target_lang', 'vi');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('active_ai_provider', 'gemini');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('restore_session_on_startup', 'true');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('tab_layout', 'vertical');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('google_client_id', '');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('local_api_enabled', 'false');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('local_api_port', '19845');
 
 CREATE TABLE IF NOT EXISTS extensions (
     id           TEXT PRIMARY KEY,
@@ -132,11 +149,89 @@ CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation_id
     ON ai_messages (conversation_id, id ASC);
 
 CREATE TABLE IF NOT EXISTS session_tabs (
-    position  INTEGER PRIMARY KEY,
-    url       TEXT NOT NULL,
-    title     TEXT NOT NULL DEFAULT '',
-    pinned    INTEGER NOT NULL DEFAULT 0,
-    is_active INTEGER NOT NULL DEFAULT 0
+    profile_id TEXT NOT NULL DEFAULT 'default',
+    position   INTEGER NOT NULL,
+    url        TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    is_active  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS profile_groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    color      TEXT NOT NULL DEFAULT '#6366f1',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS proxies (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    scheme          TEXT NOT NULL,
+    host            TEXT NOT NULL,
+    port            INTEGER NOT NULL,
+    username        TEXT NOT NULL DEFAULT '',
+    password_enc    BLOB,
+    last_ip         TEXT NOT NULL DEFAULT '',
+    last_country    TEXT NOT NULL DEFAULT '',
+    last_timezone   TEXT NOT NULL DEFAULT '',
+    last_latency_ms INTEGER,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS profiles (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    group_id         TEXT,
+    tags_json        TEXT NOT NULL DEFAULT '[]',
+    color            TEXT NOT NULL DEFAULT '#6366f1',
+    notes            TEXT NOT NULL DEFAULT '',
+    proxy_id         TEXT,
+    fingerprint_seed INTEGER NOT NULL,
+    fingerprint_json TEXT NOT NULL DEFAULT '{}',
+    sync_enabled     INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    last_opened_at   INTEGER,
+    FOREIGN KEY (group_id) REFERENCES profile_groups(id) ON DELETE SET NULL,
+    FOREIGN KEY (proxy_id) REFERENCES proxies(id) ON DELETE SET NULL
+);
+
+INSERT OR IGNORE INTO profiles (
+    id, name, color, fingerprint_seed, created_at, updated_at
+) VALUES (
+    'default', 'Default', '#3b82f6', 0,
+    CAST(strftime('%s', 'now') AS INTEGER),
+    CAST(strftime('%s', 'now') AS INTEGER)
+);
+
+CREATE TABLE IF NOT EXISTS sync_accounts (
+    provider          TEXT PRIMARY KEY,
+    email             TEXT NOT NULL,
+    display_name      TEXT NOT NULL DEFAULT '',
+    avatar_url        TEXT NOT NULL DEFAULT '',
+    refresh_token_enc BLOB,
+    access_token_enc  BLOB,
+    expires_at        INTEGER NOT NULL DEFAULT 0,
+    passphrase_salt   BLOB,
+    last_sync_at      INTEGER NOT NULL DEFAULT 0,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity_type TEXT NOT NULL,
+    entity_key  TEXT NOT NULL,
+    profile_id  TEXT NOT NULL DEFAULT 'default',
+    deleted_at  INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_key, profile_id)
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id         TEXT PRIMARY KEY,
+    token_enc  BLOB NOT NULL,
+    created_at INTEGER NOT NULL
 );
 "#;
 
@@ -151,8 +246,14 @@ pub enum StorageError {
     LockPoisoned,
     #[error("Invalid setting value for `{key}`: {value}")]
     InvalidSetting { key: String, value: String },
+    #[error("Invalid profile import URL: {0}")]
+    InvalidImportUrl(String),
     #[error("DPAPI crypto error: {0}")]
     Crypto(String),
+    #[error("Cannot delete the default profile")]
+    CannotDeleteDefaultProfile,
+    #[error("Record not found: {0}")]
+    NotFound(String),
 }
 
 /// Thread-safe SQLite persistence store for bookmarks, history, and settings.
@@ -189,11 +290,85 @@ impl Storage {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, StorageError> {
+    fn init(mut conn: Connection) -> Result<Self, StorageError> {
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn table_has_column(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+    ) -> Result<bool, StorageError> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name.eq_ignore_ascii_case(column) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+        if !Self::table_has_column(conn, "history", "profile_id")? {
+            conn.execute(
+                "ALTER TABLE history ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+                [],
+            )?;
+        }
+
+        if !Self::table_has_column(conn, "bookmarks", "profile_id")? {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE bookmarks_v5_mig (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url        TEXT NOT NULL,
+                    title      TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    UNIQUE(profile_id, url)
+                );
+                INSERT INTO bookmarks_v5_mig (id, url, title, created_at, profile_id)
+                SELECT id, url, title, created_at, 'default' FROM bookmarks;
+                DROP TABLE bookmarks;
+                ALTER TABLE bookmarks_v5_mig RENAME TO bookmarks;",
+            )?;
+            tx.commit()?;
+        }
+
+        if !Self::table_has_column(conn, "session_tabs", "profile_id")? {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE session_tabs_v5_mig (
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    position   INTEGER NOT NULL,
+                    url        TEXT NOT NULL,
+                    title      TEXT NOT NULL DEFAULT '',
+                    pinned     INTEGER NOT NULL DEFAULT 0,
+                    is_active  INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (profile_id, position)
+                );
+                INSERT INTO session_tabs_v5_mig (profile_id, position, url, title, pinned, is_active)
+                SELECT 'default', position, url, title, pinned, is_active FROM session_tabs;
+                DROP TABLE session_tabs;
+                ALTER TABLE session_tabs_v5_mig RENAME TO session_tabs;",
+            )?;
+            tx.commit()?;
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_history_profile_visited
+                ON history (profile_id, visited_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_bookmarks_profile
+                ON bookmarks (profile_id, created_at DESC);",
+        )?;
+        Ok(())
     }
 
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
@@ -240,30 +415,54 @@ impl Storage {
         })
     }
 
-    /// Adds a bookmark for `url` and `title`, updating `title` if `url` already exists.
+    /// Adds a bookmark for `url` and `title` in the default profile, updating `title` if `url` already exists.
     pub fn add_bookmark(&self, url: &str, title: &str) -> Result<Bookmark, StorageError> {
+        self.add_bookmark_for_profile(DEFAULT_PROFILE_ID, url, title)
+    }
+
+    /// Adds a bookmark for `url` and `title` scoped to `profile_id`, updating `title` if `url` already exists for that profile.
+    pub fn add_bookmark_for_profile(
+        &self,
+        profile_id: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<Bookmark, StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
         let now = Self::now_unix_secs();
         let bookmark = conn.query_row(
-            "INSERT INTO bookmarks (url, title, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(url) DO UPDATE SET title = excluded.title
+            "INSERT INTO bookmarks (profile_id, url, title, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id, url) DO UPDATE SET title = excluded.title
              RETURNING id, url, title, created_at",
-            params![url, title, now],
+            params![profile_id, url, title, now],
             Self::map_bookmark,
         )?;
         Ok(bookmark)
     }
 
-    /// Removes a bookmark by URL, returning `true` if a row was deleted.
+    /// Removes a bookmark by URL in the default profile, returning `true` if a row was deleted.
     pub fn remove_bookmark(&self, url: &str) -> Result<bool, StorageError> {
         self.remove_bookmark_by_url(url)
     }
 
-    /// Removes a bookmark by URL, returning `true` if a row was deleted.
+    /// Removes a bookmark by URL in the default profile, returning `true` if a row was deleted.
     pub fn remove_bookmark_by_url(&self, url: &str) -> Result<bool, StorageError> {
+        self.remove_bookmark_for_profile(DEFAULT_PROFILE_ID, url)
+    }
+
+    /// Removes a bookmark by URL scoped to `profile_id`, returning `true` if a row was deleted.
+    pub fn remove_bookmark_for_profile(
+        &self,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<bool, StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
-        let affected = conn.execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        let affected = conn.execute(
+            "DELETE FROM bookmarks WHERE profile_id = ?1 AND url = ?2",
+            params![profile_id, url],
+        )?;
         Ok(affected > 0)
     }
 
@@ -274,68 +473,117 @@ impl Storage {
         Ok(affected > 0)
     }
 
-    /// Lists all bookmarks ordered newest first.
+    /// Lists all bookmarks in the default profile ordered newest first.
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, StorageError> {
+        self.list_bookmarks_for_profile(DEFAULT_PROFILE_ID)
+    }
+
+    /// Lists all bookmarks scoped to `profile_id` ordered newest first.
+    pub fn list_bookmarks_for_profile(&self, profile_id: &str) -> Result<Vec<Bookmark>, StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, url, title, created_at
              FROM bookmarks
+             WHERE profile_id = ?1
              ORDER BY created_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([], Self::map_bookmark)?;
+        let rows = stmt.query_map(params![profile_id], Self::map_bookmark)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
     }
 
-    /// Returns `true` if `url` is currently bookmarked.
+    /// Returns `true` if `url` is currently bookmarked in the default profile.
     pub fn is_bookmarked(&self, url: &str) -> Result<bool, StorageError> {
+        self.is_bookmarked_for_profile(DEFAULT_PROFILE_ID, url)
+    }
+
+    /// Returns `true` if `url` is currently bookmarked in `profile_id`.
+    pub fn is_bookmarked_for_profile(
+        &self,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<bool, StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
         let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)",
-            params![url],
+            "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE profile_id = ?1 AND url = ?2)",
+            params![profile_id, url],
             |row| row.get(0),
         )?;
         Ok(exists)
     }
 
-    /// Records a page visit in browsing history.
+    /// Records a page visit in browsing history for the default profile.
     pub fn record_visit(&self, url: &str, title: &str) -> Result<(), StorageError> {
-        self.record_history(url, title)
+        self.record_visit_for_profile(DEFAULT_PROFILE_ID, url, title)
     }
 
-    /// Records a page visit in browsing history.
+    /// Records a page visit in browsing history for the default profile.
     pub fn record_history(&self, url: &str, title: &str) -> Result<(), StorageError> {
+        self.record_visit_for_profile(DEFAULT_PROFILE_ID, url, title)
+    }
+
+    /// Records a page visit in browsing history scoped to `profile_id`.
+    pub fn record_visit_for_profile(
+        &self,
+        profile_id: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<(), StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
         let now = Self::now_unix_secs();
         conn.execute(
-            "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-            params![url, title, now],
+            "INSERT INTO history (profile_id, url, title, visited_at) VALUES (?1, ?2, ?3, ?4)",
+            params![profile_id, url, title, now],
         )?;
         Ok(())
     }
 
-    /// Lists the most recent history entries up to `limit`.
+    /// Lists the most recent history entries in the default profile up to `limit`.
     pub fn list_recent_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StorageError> {
         self.list_history(None, limit)
     }
 
-    /// Searches history entries whose URL or title contains `query` (case-insensitive).
+    /// Searches history entries in the default profile whose URL or title contains `query` (case-insensitive).
     pub fn search_history(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, StorageError> {
-        self.list_history(Some(query), limit)
+        self.search_history_for_profile(DEFAULT_PROFILE_ID, query, limit)
     }
 
-    /// Lists history entries ordered newest first, optionally filtered by `query`.
+    /// Searches history entries scoped to `profile_id` whose URL or title contains `query` (case-insensitive).
+    pub fn search_history_for_profile(
+        &self,
+        profile_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.list_history_for_profile(profile_id, Some(query), limit)
+    }
+
+    /// Lists history entries in the default profile ordered newest first, optionally filtered by `query`.
     pub fn list_history(
         &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.list_history_for_profile(DEFAULT_PROFILE_ID, query, limit)
+    }
+
+    /// Lists history entries scoped to `profile_id` ordered newest first, optionally filtered by `query`.
+    pub fn list_history_for_profile(
+        &self,
+        profile_id: &str,
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let profile_id = normalize_profile_id(profile_id);
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.lock_conn()?;
 
@@ -345,31 +593,111 @@ impl Storage {
                 let mut stmt = conn.prepare(
                     "SELECT id, url, title, visited_at
                      FROM history
-                     WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+                     WHERE profile_id = ?1
+                       AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
                      ORDER BY visited_at DESC, id DESC
-                     LIMIT ?2",
+                     LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![pattern, limit_i64], Self::map_history_entry)?;
+                let rows =
+                    stmt.query_map(params![profile_id, pattern, limit_i64], Self::map_history_entry)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
             }
             None => {
                 let mut stmt = conn.prepare(
                     "SELECT id, url, title, visited_at
                      FROM history
+                     WHERE profile_id = ?1
                      ORDER BY visited_at DESC, id DESC
-                     LIMIT ?1",
+                     LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![limit_i64], Self::map_history_entry)?;
+                let rows = stmt.query_map(params![profile_id, limit_i64], Self::map_history_entry)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
             }
         }
     }
 
-    /// Deletes all browsing history entries.
+    /// Deletes all browsing history entries for the default profile.
     pub fn clear_history(&self) -> Result<(), StorageError> {
+        self.clear_history_for_profile(DEFAULT_PROFILE_ID)
+    }
+
+    /// Deletes all browsing history entries scoped to `profile_id`.
+    pub fn clear_history_for_profile(&self, profile_id: &str) -> Result<(), StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM history", [])?;
+        conn.execute("DELETE FROM history WHERE profile_id = ?1", params![profile_id])?;
         Ok(())
+    }
+
+    /// Imports bookmarks and history into the default profile in one transaction, preserving visit times
+    /// and skipping existing URLs/visits. This only writes to BrowserRust's
+    /// database; callers must obtain explicit user confirmation first.
+    pub fn import_profile_records(
+        &self,
+        bookmarks: &[ImportedBookmark],
+        history: &[ImportedHistoryEntry],
+    ) -> Result<ImportCounts, StorageError> {
+        self.import_profile_data_for_profile(DEFAULT_PROFILE_ID, bookmarks, history)
+    }
+
+    /// Imports bookmarks and history into `profile_id` in one transaction, preserving visit times
+    /// and skipping existing URLs/visits.
+    pub fn import_profile_data_for_profile(
+        &self,
+        profile_id: &str,
+        bookmarks: &[ImportedBookmark],
+        history: &[ImportedHistoryEntry],
+    ) -> Result<ImportCounts, StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
+        for url in bookmarks.iter().map(|entry| entry.url.as_str()).chain(
+            history.iter().map(|entry| entry.url.as_str()),
+        ) {
+            if !url::Url::parse(url)
+                .map(|parsed| {
+                    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+                })
+                .unwrap_or(false)
+            {
+                return Err(StorageError::InvalidImportUrl(url.to_owned()));
+            }
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut counts = ImportCounts::default();
+
+        for bookmark in bookmarks {
+            let changed = tx.execute(
+                "INSERT INTO bookmarks (profile_id, url, title, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id, url) DO NOTHING",
+                params![profile_id, bookmark.url, bookmark.title, Self::now_unix_secs()],
+            )?;
+            if changed == 1 {
+                counts.bookmarks_added += 1;
+            } else {
+                counts.bookmarks_skipped += 1;
+            }
+        }
+
+        for entry in history {
+            let changed = tx.execute(
+                "INSERT INTO history (profile_id, url, title, visited_at)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM history WHERE profile_id = ?1 AND url = ?2 AND visited_at = ?4
+                 )",
+                params![profile_id, entry.url, entry.title, entry.visited_at],
+            )?;
+            if changed == 1 {
+                counts.history_added += 1;
+            } else {
+                counts.history_skipped += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(counts)
     }
 
     /// Inserts a new download record in `InProgress` state and returns it.
@@ -498,7 +826,11 @@ impl Storage {
                 'floating_video_button',
                 'translate_target_lang',
                 'active_ai_provider',
-                'restore_session_on_startup'
+                'restore_session_on_startup',
+                'tab_layout',
+                'google_client_id',
+                'local_api_enabled',
+                'local_api_port'
             )",
         )?;
         let mut settings = BrowserSettings::default();
@@ -568,6 +900,28 @@ impl Storage {
                 "restore_session_on_startup" => {
                     settings.restore_session_on_startup = parse_bool_setting(&key, &value)?;
                 }
+                "tab_layout" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if is_supported_tab_layout(&normalized) {
+                        settings.tab_layout = normalized;
+                    } else {
+                        return Err(StorageError::InvalidSetting { key, value });
+                    }
+                }
+                "google_client_id" => {
+                    settings.google_client_id = value.trim().to_string();
+                }
+                "local_api_enabled" => {
+                    settings.local_api_enabled = parse_bool_setting(&key, &value)?;
+                }
+                "local_api_port" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| StorageError::InvalidSetting { key, value })?;
+                    let clamped_u16 = parsed.min(u16::MAX as u64) as u16;
+                    settings.local_api_port = clamp_local_api_port(clamped_u16);
+                }
                 _ => {}
             }
         }
@@ -633,18 +987,80 @@ impl Storage {
         self.upsert_setting("restore_session_on_startup", value)
     }
 
-    /// Replaces all saved session tabs atomically, capped at `MAX_SESSION_TABS`.
+    /// Reads the persisted tab layout (`vertical` or `horizontal`).
+    pub fn get_tab_layout(&self) -> Result<String, StorageError> {
+        Ok(self.get_settings()?.tab_layout)
+    }
+
+    /// Persists the tab layout (`vertical` or `horizontal`) after allowlist validation.
+    pub fn set_tab_layout(&self, layout: &str) -> Result<(), StorageError> {
+        let normalized = layout.trim().to_ascii_lowercase();
+        if !is_supported_tab_layout(&normalized) {
+            return Err(StorageError::InvalidSetting {
+                key: "tab_layout".to_string(),
+                value: layout.to_string(),
+            });
+        }
+        self.upsert_setting("tab_layout", &normalized)
+    }
+
+    /// Reads the configured Google OAuth Client ID (empty string if unset).
+    pub fn get_google_client_id(&self) -> Result<String, StorageError> {
+        Ok(self.get_settings()?.google_client_id)
+    }
+
+    /// Persists the user-configured Google OAuth Client ID.
+    pub fn set_google_client_id(&self, client_id: &str) -> Result<(), StorageError> {
+        self.upsert_setting("google_client_id", client_id.trim())
+    }
+
+    /// Reads whether the localhost automation API is enabled.
+    pub fn get_local_api_enabled(&self) -> Result<bool, StorageError> {
+        Ok(self.get_settings()?.local_api_enabled)
+    }
+
+    /// Persists whether the localhost automation API is enabled.
+    pub fn set_local_api_enabled(&self, enabled: bool) -> Result<(), StorageError> {
+        let value = if enabled { "true" } else { "false" };
+        self.upsert_setting("local_api_enabled", value)
+    }
+
+    /// Reads the localhost automation API port (`1024..=65535`).
+    pub fn get_local_api_port(&self) -> Result<u16, StorageError> {
+        Ok(self.get_settings()?.local_api_port)
+    }
+
+    /// Persists the localhost automation API port, clamped to `1024..=65535`.
+    pub fn set_local_api_port(&self, port: u16) -> Result<(), StorageError> {
+        let clamped = clamp_local_api_port(port);
+        self.upsert_setting("local_api_port", &clamped.to_string())
+    }
+
+    /// Replaces all saved session tabs for the default profile atomically, capped at `MAX_SESSION_TABS`.
     pub fn save_session_tabs(&self, tabs: &[SessionTab]) -> Result<(), StorageError> {
+        self.save_session_tabs_for_profile(DEFAULT_PROFILE_ID, tabs)
+    }
+
+    /// Replaces all saved session tabs for `profile_id` atomically, capped at `MAX_SESSION_TABS`.
+    pub fn save_session_tabs_for_profile(
+        &self,
+        profile_id: &str,
+        tabs: &[SessionTab],
+    ) -> Result<(), StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM session_tabs", [])?;
+        tx.execute(
+            "DELETE FROM session_tabs WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
 
         let mut saw_active = false;
         let mut position = 0i64;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO session_tabs (position, url, title, pinned, is_active)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO session_tabs (profile_id, position, url, title, pinned, is_active)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for tab in tabs {
                 if (position as usize) >= MAX_SESSION_TABS {
@@ -661,7 +1077,14 @@ impl Storage {
                     0i64
                 };
                 let pinned = if tab.pinned { 1i64 } else { 0i64 };
-                stmt.execute(params![position, url, tab.title.trim(), pinned, is_active])?;
+                stmt.execute(params![
+                    profile_id,
+                    position,
+                    url,
+                    tab.title.trim(),
+                    pinned,
+                    is_active
+                ])?;
                 position += 1;
             }
         }
@@ -670,16 +1093,26 @@ impl Storage {
         Ok(())
     }
 
-    /// Loads saved session tabs ordered by `position` ascending.
+    /// Loads saved session tabs for the default profile ordered by `position` ascending.
     pub fn load_session_tabs(&self) -> Result<Vec<SessionTab>, StorageError> {
+        self.load_session_tabs_for_profile(DEFAULT_PROFILE_ID)
+    }
+
+    /// Loads saved session tabs for `profile_id` ordered by `position` ascending.
+    pub fn load_session_tabs_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<SessionTab>, StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT url, title, pinned, is_active
              FROM session_tabs
+             WHERE profile_id = ?1
              ORDER BY position ASC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![MAX_SESSION_TABS as i64], |row| {
+        let rows = stmt.query_map(params![profile_id, MAX_SESSION_TABS as i64], |row| {
             let pinned_int: i64 = row.get(2)?;
             let active_int: i64 = row.get(3)?;
             Ok(SessionTab {
@@ -692,10 +1125,19 @@ impl Storage {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Clears all persisted session tabs.
+    /// Clears all persisted session tabs for the default profile.
     pub fn clear_session_tabs(&self) -> Result<(), StorageError> {
+        self.clear_session_tabs_for_profile(DEFAULT_PROFILE_ID)
+    }
+
+    /// Clears all persisted session tabs for `profile_id`.
+    pub fn clear_session_tabs_for_profile(&self, profile_id: &str) -> Result<(), StorageError> {
+        let profile_id = normalize_profile_id(profile_id);
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM session_tabs", [])?;
+        conn.execute(
+            "DELETE FROM session_tabs WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
         Ok(())
     }
 
@@ -1252,6 +1694,1173 @@ impl Storage {
         let rows = stmt.query_map(params![conversation_id], Self::map_ai_message)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
     }
+
+    // -------------------------------------------------------------------------
+    // Profile Groups CRUD
+    // -------------------------------------------------------------------------
+
+    fn map_profile_group(row: &Row<'_>) -> rusqlite::Result<ProfileGroup> {
+        Ok(ProfileGroup {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            color: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    }
+
+    /// Creates a new profile group and returns the persisted record.
+    pub fn create_profile_group(
+        &self,
+        name: &str,
+        color: Option<&str>,
+    ) -> Result<ProfileGroup, StorageError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "profile_group.name".to_string(),
+                value: name.to_string(),
+            });
+        }
+        let final_color = color
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_COLOR);
+        let id = generate_id("grp");
+        let now = Self::now_unix_secs();
+
+        let conn = self.lock_conn()?;
+        let group = conn.query_row(
+            "INSERT INTO profile_groups (id, name, color, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             RETURNING id, name, color, created_at",
+            params![id, trimmed_name, final_color, now],
+            Self::map_profile_group,
+        )?;
+        Ok(group)
+    }
+
+    /// Fetches a single profile group by `id`.
+    pub fn get_profile_group(&self, id: &str) -> Result<Option<ProfileGroup>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, name, color, created_at FROM profile_groups WHERE id = ?1",
+            params![id],
+            Self::map_profile_group,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Lists all profile groups ordered alphabetically by name.
+    pub fn list_profile_groups(&self) -> Result<Vec<ProfileGroup>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, color, created_at
+             FROM profile_groups
+             ORDER BY name COLLATE NOCASE ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_profile_group)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Updates a profile group's name and color, returning the updated record if it exists.
+    pub fn update_profile_group(
+        &self,
+        id: &str,
+        name: &str,
+        color: &str,
+    ) -> Result<Option<ProfileGroup>, StorageError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "profile_group.name".to_string(),
+                value: name.to_string(),
+            });
+        }
+        let final_color = if color.trim().is_empty() {
+            DEFAULT_PROFILE_COLOR
+        } else {
+            color.trim()
+        };
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "UPDATE profile_groups
+             SET name = ?2, color = ?3
+             WHERE id = ?1
+             RETURNING id, name, color, created_at",
+            params![id, trimmed_name, final_color],
+            Self::map_profile_group,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Deletes a profile group by `id` (member profiles have `group_id` set to `NULL`).
+    pub fn delete_profile_group(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute("DELETE FROM profile_groups WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Proxies CRUD (DPAPI password encryption at rest)
+    // -------------------------------------------------------------------------
+
+    fn map_proxy_public(row: &Row<'_>) -> rusqlite::Result<ProxyPublicRecord> {
+        let port_i64: i64 = row.get(4)?;
+        let password_enc: Option<Vec<u8>> = row.get(6)?;
+        Ok(ProxyPublicRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            scheme: row.get(2)?,
+            host: row.get(3)?,
+            port: u16::try_from(port_i64).unwrap_or(0),
+            username: row.get(5)?,
+            has_password: password_enc.as_ref().is_some_and(|b| !b.is_empty()),
+            last_ip: row.get(7)?,
+            last_country: row.get(8)?,
+            last_timezone: row.get(9)?,
+            last_latency_ms: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
+    }
+
+    /// Creates a new proxy entry, encrypting any non-empty password with Windows DPAPI.
+    pub fn create_proxy(
+        &self,
+        name: &str,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: Option<&str>,
+    ) -> Result<ProxyPublicRecord, StorageError> {
+        let final_scheme = normalize_proxy_scheme(scheme)?;
+        let final_host = host.trim();
+        if final_host.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "proxy.host".to_string(),
+                value: host.to_string(),
+            });
+        }
+        if port == 0 {
+            return Err(StorageError::InvalidSetting {
+                key: "proxy.port".to_string(),
+                value: port.to_string(),
+            });
+        }
+        let final_name = if name.trim().is_empty() {
+            format!("{final_scheme}://{final_host}:{port}")
+        } else {
+            name.trim().to_string()
+        };
+        let password_enc = match password.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(pw) => Some(crypto::protect_secret(pw)?),
+            None => None,
+        };
+        let id = generate_id("prx");
+        let now = Self::now_unix_secs();
+
+        let conn = self.lock_conn()?;
+        let record = conn.query_row(
+            "INSERT INTO proxies (
+                 id, name, scheme, host, port, username, password_enc, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             RETURNING id, name, scheme, host, port, username, password_enc,
+                       last_ip, last_country, last_timezone, last_latency_ms,
+                       created_at, updated_at",
+            params![
+                id,
+                final_name,
+                final_scheme,
+                final_host,
+                i64::from(port),
+                username.trim(),
+                password_enc,
+                now,
+                now,
+            ],
+            Self::map_proxy_public,
+        )?;
+        Ok(record)
+    }
+
+    /// Fetches a UI-safe proxy record by `id`.
+    pub fn get_proxy_public(&self, id: &str) -> Result<Option<ProxyPublicRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, name, scheme, host, port, username, password_enc,
+                    last_ip, last_country, last_timezone, last_latency_ms,
+                    created_at, updated_at
+             FROM proxies
+             WHERE id = ?1",
+            params![id],
+            Self::map_proxy_public,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Backend-only getter returning decrypted proxy credentials. Never forward to UI/IPC layers.
+    pub fn get_proxy_secret(&self, id: &str) -> Result<Option<ProxySecretRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, String, String, i64, String, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT id, name, scheme, host, port, username, password_enc
+                 FROM proxies
+                 WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        match row {
+            Some((id, name, scheme, host, port_i64, username, enc)) => {
+                let password = match enc {
+                    Some(blob) if !blob.is_empty() => crypto::unprotect_secret(&blob)?,
+                    _ => String::new(),
+                };
+                Ok(Some(ProxySecretRecord {
+                    id,
+                    name,
+                    scheme,
+                    host,
+                    port: u16::try_from(port_i64).unwrap_or(0),
+                    username,
+                    password,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all UI-safe proxy records ordered most recently updated first.
+    pub fn list_proxies_public(&self) -> Result<Vec<ProxyPublicRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, scheme, host, port, username, password_enc,
+                    last_ip, last_country, last_timezone, last_latency_ms,
+                    created_at, updated_at
+             FROM proxies
+             ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_proxy_public)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Updates a proxy record.
+    ///
+    /// - `new_password == Some(non_empty)`: encrypts and replaces `password_enc`.
+    /// - `new_password == Some("")`: clears `password_enc` to `NULL`.
+    /// - `new_password == None`: preserves any existing `password_enc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_proxy(
+        &self,
+        id: &str,
+        name: &str,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        new_password: Option<&str>,
+    ) -> Result<Option<ProxyPublicRecord>, StorageError> {
+        let final_scheme = normalize_proxy_scheme(scheme)?;
+        let final_host = host.trim();
+        if final_host.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "proxy.host".to_string(),
+                value: host.to_string(),
+            });
+        }
+        if port == 0 {
+            return Err(StorageError::InvalidSetting {
+                key: "proxy.port".to_string(),
+                value: port.to_string(),
+            });
+        }
+        let final_name = if name.trim().is_empty() {
+            format!("{final_scheme}://{final_host}:{port}")
+        } else {
+            name.trim().to_string()
+        };
+        let now = Self::now_unix_secs();
+
+        let conn = self.lock_conn()?;
+        match new_password {
+            Some(pw) if !pw.trim().is_empty() => {
+                let encrypted = crypto::protect_secret(pw.trim())?;
+                conn.query_row(
+                    "UPDATE proxies
+                     SET name = ?2, scheme = ?3, host = ?4, port = ?5,
+                         username = ?6, password_enc = ?7, updated_at = ?8
+                     WHERE id = ?1
+                     RETURNING id, name, scheme, host, port, username, password_enc,
+                               last_ip, last_country, last_timezone, last_latency_ms,
+                               created_at, updated_at",
+                    params![
+                        id,
+                        final_name,
+                        final_scheme,
+                        final_host,
+                        i64::from(port),
+                        username.trim(),
+                        encrypted,
+                        now,
+                    ],
+                    Self::map_proxy_public,
+                )
+                .optional()
+                .map_err(StorageError::from)
+            }
+            Some(_) => conn
+                .query_row(
+                    "UPDATE proxies
+                     SET name = ?2, scheme = ?3, host = ?4, port = ?5,
+                         username = ?6, password_enc = NULL, updated_at = ?7
+                     WHERE id = ?1
+                     RETURNING id, name, scheme, host, port, username, password_enc,
+                               last_ip, last_country, last_timezone, last_latency_ms,
+                               created_at, updated_at",
+                    params![
+                        id,
+                        final_name,
+                        final_scheme,
+                        final_host,
+                        i64::from(port),
+                        username.trim(),
+                        now,
+                    ],
+                    Self::map_proxy_public,
+                )
+                .optional()
+                .map_err(StorageError::from),
+            None => conn
+                .query_row(
+                    "UPDATE proxies
+                     SET name = ?2, scheme = ?3, host = ?4, port = ?5,
+                         username = ?6, updated_at = ?7
+                     WHERE id = ?1
+                     RETURNING id, name, scheme, host, port, username, password_enc,
+                               last_ip, last_country, last_timezone, last_latency_ms,
+                               created_at, updated_at",
+                    params![
+                        id,
+                        final_name,
+                        final_scheme,
+                        final_host,
+                        i64::from(port),
+                        username.trim(),
+                        now,
+                    ],
+                    Self::map_proxy_public,
+                )
+                .optional()
+                .map_err(StorageError::from),
+        }
+    }
+
+    /// Updates cached health-check telemetry for a proxy (`last_ip`, `last_country`, `last_timezone`, `last_latency_ms`).
+    pub fn update_proxy_health(
+        &self,
+        id: &str,
+        last_ip: &str,
+        last_country: &str,
+        last_timezone: &str,
+        last_latency_ms: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let now = Self::now_unix_secs();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE proxies
+             SET last_ip = ?2, last_country = ?3, last_timezone = ?4,
+                 last_latency_ms = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                last_ip.trim(),
+                last_country.trim(),
+                last_timezone.trim(),
+                last_latency_ms,
+                now,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes a proxy by `id` (profiles referencing it have `proxy_id` set to `NULL`).
+    pub fn delete_proxy(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute("DELETE FROM proxies WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Profiles CRUD
+    // -------------------------------------------------------------------------
+
+    fn map_profile(row: &Row<'_>) -> rusqlite::Result<ProfileRecord> {
+        let tags_raw: String = row.get(3)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+        let sync_enabled_int: i64 = row.get(9)?;
+        Ok(ProfileRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            group_id: row.get(2)?,
+            tags,
+            color: row.get(4)?,
+            notes: row.get(5)?,
+            proxy_id: row.get(6)?,
+            fingerprint_seed: row.get(7)?,
+            fingerprint_json: row.get(8)?,
+            sync_enabled: sync_enabled_int != 0,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
+            last_opened_at: row.get(12)?,
+        })
+    }
+
+    /// Creates a new isolated browser profile and returns the persisted record.
+    pub fn create_profile(&self, input: &NewProfileInput) -> Result<ProfileRecord, StorageError> {
+        let trimmed_name = input.name.trim();
+        if trimmed_name.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "profile.name".to_string(),
+                value: input.name.clone(),
+            });
+        }
+        let id = generate_id("prf");
+        let now = Self::now_unix_secs();
+        let color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_COLOR);
+        let notes = input.notes.as_deref().unwrap_or("").trim();
+        let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".to_string());
+        let seed = input
+            .fingerprint_seed
+            .unwrap_or_else(generate_fingerprint_seed);
+        let fp_json = input
+            .fingerprint_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("{}");
+
+        let conn = self.lock_conn()?;
+        let profile = conn.query_row(
+            "INSERT INTO profiles (
+                 id, name, group_id, tags_json, color, notes, proxy_id,
+                 fingerprint_seed, fingerprint_json, sync_enabled, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             RETURNING id, name, group_id, tags_json, color, notes, proxy_id,
+                       fingerprint_seed, fingerprint_json, sync_enabled,
+                       created_at, updated_at, last_opened_at",
+            params![
+                id,
+                trimmed_name,
+                input.group_id.as_deref(),
+                tags_json,
+                color,
+                notes,
+                input.proxy_id.as_deref(),
+                seed,
+                fp_json,
+                i64::from(input.sync_enabled),
+                now,
+                now,
+            ],
+            Self::map_profile,
+        )?;
+        Ok(profile)
+    }
+
+    /// Fetches a single browser profile by `id`.
+    pub fn get_profile(&self, id: &str) -> Result<Option<ProfileRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, name, group_id, tags_json, color, notes, proxy_id,
+                    fingerprint_seed, fingerprint_json, sync_enabled,
+                    created_at, updated_at, last_opened_at
+             FROM profiles
+             WHERE id = ?1",
+            params![id],
+            Self::map_profile,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Lists all profiles with `'default'` first, followed by remaining profiles ordered by creation time.
+    pub fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, group_id, tags_json, color, notes, proxy_id,
+                    fingerprint_seed, fingerprint_json, sync_enabled,
+                    created_at, updated_at, last_opened_at
+             FROM profiles
+             ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END ASC,
+                      created_at ASC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_profile)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Updates mutable fields of an existing profile and returns the updated record if found.
+    pub fn update_profile(
+        &self,
+        id: &str,
+        input: &UpdateProfileInput,
+    ) -> Result<Option<ProfileRecord>, StorageError> {
+        let existing = match self.get_profile(id)? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+
+        let name = match &input.name {
+            Some(n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err(StorageError::InvalidSetting {
+                        key: "profile.name".to_string(),
+                        value: n.clone(),
+                    });
+                }
+                trimmed.to_string()
+            }
+            None => existing.name,
+        };
+        let group_id = match &input.group_id {
+            Some(v) => v.clone(),
+            None => existing.group_id,
+        };
+        let tags = input.tags.clone().unwrap_or(existing.tags);
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+        let color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .unwrap_or(existing.color);
+        let notes = input
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_string)
+            .unwrap_or(existing.notes);
+        let proxy_id = match &input.proxy_id {
+            Some(v) => v.clone(),
+            None => existing.proxy_id,
+        };
+        let fingerprint_seed = input.fingerprint_seed.unwrap_or(existing.fingerprint_seed);
+        let fingerprint_json = input
+            .fingerprint_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(existing.fingerprint_json);
+        let sync_enabled = input.sync_enabled.unwrap_or(existing.sync_enabled);
+        let now = Self::now_unix_secs();
+
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "UPDATE profiles
+             SET name = ?2, group_id = ?3, tags_json = ?4, color = ?5, notes = ?6,
+                 proxy_id = ?7, fingerprint_seed = ?8, fingerprint_json = ?9,
+                 sync_enabled = ?10, updated_at = ?11
+             WHERE id = ?1
+             RETURNING id, name, group_id, tags_json, color, notes, proxy_id,
+                       fingerprint_seed, fingerprint_json, sync_enabled,
+                       created_at, updated_at, last_opened_at",
+            params![
+                id,
+                name,
+                group_id.as_deref(),
+                tags_json,
+                color,
+                notes,
+                proxy_id.as_deref(),
+                fingerprint_seed,
+                fingerprint_json,
+                i64::from(sync_enabled),
+                now,
+            ],
+            Self::map_profile,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Deletes a browser profile by `id`. Never allows deleting the `'default'` profile.
+    pub fn delete_profile(&self, id: &str) -> Result<bool, StorageError> {
+        if id.trim() == DEFAULT_PROFILE_ID {
+            return Err(StorageError::CannotDeleteDefaultProfile);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM bookmarks WHERE profile_id = ?1", params![id])?;
+        tx.execute("DELETE FROM history WHERE profile_id = ?1", params![id])?;
+        tx.execute("DELETE FROM session_tabs WHERE profile_id = ?1", params![id])?;
+        let affected = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Clones an existing profile with a new name, fresh unique `id`, and fresh `fingerprint_seed`.
+    pub fn clone_profile(
+        &self,
+        source_id: &str,
+        new_name: &str,
+    ) -> Result<ProfileRecord, StorageError> {
+        let source = self
+            .get_profile(source_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("profile:{source_id}")))?;
+        let final_name = if new_name.trim().is_empty() {
+            format!("{} (Copy)", source.name)
+        } else {
+            new_name.trim().to_string()
+        };
+        let input = NewProfileInput {
+            name: final_name,
+            group_id: source.group_id,
+            tags: source.tags,
+            color: Some(source.color),
+            notes: Some(source.notes),
+            proxy_id: source.proxy_id,
+            fingerprint_seed: Some(generate_fingerprint_seed()),
+            fingerprint_json: Some(source.fingerprint_json),
+            sync_enabled: source.sync_enabled,
+        };
+        self.create_profile(&input)
+    }
+
+    /// Updates `last_opened_at` to the current Unix timestamp for profile `id`.
+    pub fn touch_last_opened(&self, id: &str) -> Result<bool, StorageError> {
+        let now = Self::now_unix_secs();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE profiles SET last_opened_at = ?2, updated_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Creates `count` profiles in a single transaction, named `"{prefix} 1"` .. `"{prefix} {count}"`,
+    /// each with a unique `id` and fresh `fingerprint_seed`.
+    pub fn batch_create_profiles(
+        &self,
+        prefix: &str,
+        count: usize,
+        template: &NewProfileInput,
+    ) -> Result<Vec<ProfileRecord>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let base_prefix = if prefix.trim().is_empty() {
+            "Profile"
+        } else {
+            prefix.trim()
+        };
+        let now = Self::now_unix_secs();
+        let color = template
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_COLOR);
+        let notes = template.notes.as_deref().unwrap_or("").trim();
+        let tags_json = serde_json::to_string(&template.tags).unwrap_or_else(|_| "[]".to_string());
+        let fp_json = template
+            .fingerprint_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("{}");
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut created = Vec::with_capacity(count);
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO profiles (
+                     id, name, group_id, tags_json, color, notes, proxy_id,
+                     fingerprint_seed, fingerprint_json, sync_enabled, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 RETURNING id, name, group_id, tags_json, color, notes, proxy_id,
+                           fingerprint_seed, fingerprint_json, sync_enabled,
+                           created_at, updated_at, last_opened_at",
+            )?;
+            for i in 1..=count {
+                let id = generate_id("prf");
+                let name = format!("{base_prefix} {i}");
+                let seed = generate_fingerprint_seed();
+                let record = stmt.query_row(
+                    params![
+                        id,
+                        name,
+                        template.group_id.as_deref(),
+                        tags_json,
+                        color,
+                        notes,
+                        template.proxy_id.as_deref(),
+                        seed,
+                        fp_json,
+                        i64::from(template.sync_enabled),
+                        now,
+                        now,
+                    ],
+                    Self::map_profile,
+                )?;
+                created.push(record);
+            }
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sync Accounts CRUD (DPAPI OAuth token encryption at rest)
+    // -------------------------------------------------------------------------
+
+    fn map_sync_account_public(row: &Row<'_>) -> rusqlite::Result<SyncAccountPublic> {
+        let refresh_enc: Option<Vec<u8>> = row.get(4)?;
+        let access_enc: Option<Vec<u8>> = row.get(5)?;
+        let salt: Option<Vec<u8>> = row.get(7)?;
+        Ok(SyncAccountPublic {
+            provider: row.get(0)?,
+            email: row.get(1)?,
+            display_name: row.get(2)?,
+            avatar_url: row.get(3)?,
+            has_refresh_token: refresh_enc.as_ref().is_some_and(|b| !b.is_empty()),
+            has_access_token: access_enc.as_ref().is_some_and(|b| !b.is_empty()),
+            expires_at: row.get(6)?,
+            has_passphrase_salt: salt.as_ref().is_some_and(|b| !b.is_empty()),
+            last_sync_at: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    }
+
+    /// Upserts a cloud sync account, encrypting OAuth tokens with Windows DPAPI.
+    ///
+    /// Token fields (`refresh_token`, `access_token`) preserve existing encrypted values
+    /// when `None`, clear to `NULL` when `Some("")`, and encrypt when `Some(non_empty)`.
+    pub fn upsert_sync_account(
+        &self,
+        input: &UpsertSyncAccountInput,
+    ) -> Result<SyncAccountPublic, StorageError> {
+        let provider = input.provider.trim().to_ascii_lowercase();
+        if provider.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "sync_account.provider".to_string(),
+                value: input.provider.clone(),
+            });
+        }
+        let email = input.email.trim();
+        if email.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "sync_account.email".to_string(),
+                value: input.email.clone(),
+            });
+        }
+
+        let conn = self.lock_conn()?;
+        let existing: Option<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64)> = conn
+            .query_row(
+                "SELECT refresh_token_enc, access_token_enc, passphrase_salt, last_sync_at
+                 FROM sync_accounts WHERE provider = ?1",
+                params![provider],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        let (prev_refresh, prev_access, prev_salt, prev_last_sync) =
+            existing.unwrap_or((None, None, None, 0));
+
+        let refresh_enc = match &input.refresh_token {
+            Some(tok) if !tok.trim().is_empty() => Some(crypto::protect_secret(tok.trim())?),
+            Some(_) => None,
+            None => prev_refresh,
+        };
+        let access_enc = match &input.access_token {
+            Some(tok) if !tok.trim().is_empty() => Some(crypto::protect_secret(tok.trim())?),
+            Some(_) => None,
+            None => prev_access,
+        };
+        let passphrase_salt = match &input.passphrase_salt {
+            Some(salt) if !salt.is_empty() => Some(salt.clone()),
+            Some(_) => None,
+            None => prev_salt,
+        };
+        let last_sync_at = input.last_sync_at.unwrap_or(prev_last_sync);
+        let now = Self::now_unix_secs();
+
+        let record = conn.query_row(
+            "INSERT INTO sync_accounts (
+                 provider, email, display_name, avatar_url,
+                 refresh_token_enc, access_token_enc, expires_at,
+                 passphrase_salt, last_sync_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(provider) DO UPDATE SET
+                 email = excluded.email,
+                 display_name = excluded.display_name,
+                 avatar_url = excluded.avatar_url,
+                 refresh_token_enc = excluded.refresh_token_enc,
+                 access_token_enc = excluded.access_token_enc,
+                 expires_at = excluded.expires_at,
+                 passphrase_salt = excluded.passphrase_salt,
+                 last_sync_at = excluded.last_sync_at,
+                 updated_at = excluded.updated_at
+             RETURNING provider, email, display_name, avatar_url,
+                       refresh_token_enc, access_token_enc, expires_at,
+                       passphrase_salt, last_sync_at, updated_at",
+            params![
+                provider,
+                email,
+                input.display_name.trim(),
+                input.avatar_url.trim(),
+                refresh_enc,
+                access_enc,
+                input.expires_at,
+                passphrase_salt,
+                last_sync_at,
+                now,
+            ],
+            Self::map_sync_account_public,
+        )?;
+        Ok(record)
+    }
+
+    /// Returns the UI-safe sync account status for `provider`.
+    pub fn get_sync_account_public(
+        &self,
+        provider: &str,
+    ) -> Result<Option<SyncAccountPublic>, StorageError> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT provider, email, display_name, avatar_url,
+                    refresh_token_enc, access_token_enc, expires_at,
+                    passphrase_salt, last_sync_at, updated_at
+             FROM sync_accounts
+             WHERE provider = ?1",
+            params![provider],
+            Self::map_sync_account_public,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Backend-only getter returning decrypted OAuth tokens for `provider`. Never forward to UI/IPC.
+    pub fn get_sync_account_secret(
+        &self,
+        provider: &str,
+    ) -> Result<Option<SyncAccountSecret>, StorageError> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let conn = self.lock_conn()?;
+        type SyncSecretRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            i64,
+            Option<Vec<u8>>,
+            i64,
+            i64,
+        );
+        let row: Option<SyncSecretRow> = conn
+            .query_row(
+                "SELECT provider, email, display_name, avatar_url,
+                        refresh_token_enc, access_token_enc, expires_at,
+                        passphrase_salt, last_sync_at, updated_at
+                 FROM sync_accounts
+                 WHERE provider = ?1",
+                params![provider],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        match row {
+            Some((
+                provider,
+                email,
+                display_name,
+                avatar_url,
+                refresh_enc,
+                access_enc,
+                expires_at,
+                passphrase_salt,
+                last_sync_at,
+                updated_at,
+            )) => {
+                let refresh_token = match refresh_enc {
+                    Some(blob) if !blob.is_empty() => crypto::unprotect_secret(&blob)?,
+                    _ => String::new(),
+                };
+                let access_token = match access_enc {
+                    Some(blob) if !blob.is_empty() => crypto::unprotect_secret(&blob)?,
+                    _ => String::new(),
+                };
+                Ok(Some(SyncAccountSecret {
+                    provider,
+                    email,
+                    display_name,
+                    avatar_url,
+                    refresh_token,
+                    access_token,
+                    expires_at,
+                    passphrase_salt,
+                    last_sync_at,
+                    updated_at,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Updates `last_sync_at` for `provider`.
+    pub fn update_sync_last_sync_at(
+        &self,
+        provider: &str,
+        last_sync_at: i64,
+    ) -> Result<bool, StorageError> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let now = Self::now_unix_secs();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE sync_accounts SET last_sync_at = ?2, updated_at = ?3 WHERE provider = ?1",
+            params![provider, last_sync_at, now],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Removes the sync account row for `provider` (sign-out).
+    pub fn clear_sync_account(&self, provider: &str) -> Result<bool, StorageError> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "DELETE FROM sync_accounts WHERE provider = ?1",
+            params![provider],
+        )?;
+        Ok(affected > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sync Tombstones CRUD
+    // -------------------------------------------------------------------------
+
+    fn map_sync_tombstone(row: &Row<'_>) -> rusqlite::Result<SyncTombstone> {
+        Ok(SyncTombstone {
+            entity_type: row.get(0)?,
+            entity_key: row.get(1)?,
+            profile_id: row.get(2)?,
+            deleted_at: row.get(3)?,
+        })
+    }
+
+    /// Records (or updates) a deletion tombstone for cloud sync conflict resolution.
+    pub fn record_sync_tombstone(
+        &self,
+        entity_type: &str,
+        entity_key: &str,
+        profile_id: &str,
+    ) -> Result<SyncTombstone, StorageError> {
+        let etype = entity_type.trim();
+        let ekey = entity_key.trim();
+        if etype.is_empty() || ekey.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "sync_tombstone".to_string(),
+                value: format!("{entity_type}:{entity_key}"),
+            });
+        }
+        let profile_id = normalize_profile_id(profile_id);
+        let now = Self::now_unix_secs();
+        let conn = self.lock_conn()?;
+        let tombstone = conn.query_row(
+            "INSERT INTO sync_tombstones (entity_type, entity_key, profile_id, deleted_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(entity_type, entity_key, profile_id) DO UPDATE SET
+                 deleted_at = excluded.deleted_at
+             RETURNING entity_type, entity_key, profile_id, deleted_at",
+            params![etype, ekey, profile_id, now],
+            Self::map_sync_tombstone,
+        )?;
+        Ok(tombstone)
+    }
+
+    /// Lists all tombstones with `deleted_at >= since_unix_secs`, ordered oldest first.
+    pub fn list_sync_tombstones_since(
+        &self,
+        since_unix_secs: i64,
+    ) -> Result<Vec<SyncTombstone>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT entity_type, entity_key, profile_id, deleted_at
+             FROM sync_tombstones
+             WHERE deleted_at >= ?1
+             ORDER BY deleted_at ASC, entity_type ASC, entity_key ASC",
+        )?;
+        let rows = stmt.query_map(params![since_unix_secs], Self::map_sync_tombstone)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Deletes tombstones strictly older than `before_unix_secs`, returning the number pruned.
+    pub fn prune_sync_tombstones_before(
+        &self,
+        before_unix_secs: i64,
+    ) -> Result<usize, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "DELETE FROM sync_tombstones WHERE deleted_at < ?1",
+            params![before_unix_secs],
+        )?;
+        Ok(affected)
+    }
+
+    // -------------------------------------------------------------------------
+    // Local API Tokens (DPAPI encrypted at rest)
+    // -------------------------------------------------------------------------
+
+    /// Returns the decrypted bearer token for `id`, creating and DPAPI-encrypting a new
+    /// random 256-bit hex token on first call.
+    pub fn get_or_create_dpapi_token(&self, id: &str) -> Result<String, StorageError> {
+        let token_id = id.trim();
+        if token_id.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "api_token.id".to_string(),
+                value: id.to_string(),
+            });
+        }
+        let conn = self.lock_conn()?;
+        let existing: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT token_enc FROM api_tokens WHERE id = ?1",
+                params![token_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(blob) = existing {
+            return crypto::unprotect_secret(&blob);
+        }
+
+        let token = generate_bearer_token();
+        let encrypted = crypto::protect_secret(&token)?;
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "INSERT INTO api_tokens (id, token_enc, created_at) VALUES (?1, ?2, ?3)",
+            params![token_id, encrypted, now],
+        )?;
+        Ok(token)
+    }
+
+    /// Rotates the DPAPI-encrypted bearer token for `id` and returns the new plaintext token.
+    pub fn rotate_dpapi_token(&self, id: &str) -> Result<String, StorageError> {
+        let token_id = id.trim();
+        if token_id.is_empty() {
+            return Err(StorageError::InvalidSetting {
+                key: "api_token.id".to_string(),
+                value: id.to_string(),
+            });
+        }
+        let token = generate_bearer_token();
+        let encrypted = crypto::protect_secret(&token)?;
+        let now = Self::now_unix_secs();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO api_tokens (id, token_enc, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 token_enc = excluded.token_enc,
+                 created_at = excluded.created_at",
+            params![token_id, encrypted, now],
+        )?;
+        Ok(token)
+    }
+}
+
+fn normalize_profile_id(profile_id: &str) -> &str {
+    let trimmed = profile_id.trim();
+    if trimmed.is_empty() {
+        DEFAULT_PROFILE_ID
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_proxy_scheme(scheme: &str) -> Result<String, StorageError> {
+    let normalized = scheme.trim().to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "http" | "https" | "socks4" | "socks5" | "socks5h"
+    ) {
+        Ok(normalized)
+    } else {
+        Err(StorageError::InvalidSetting {
+            key: "proxy.scheme".to_string(),
+            value: scheme.to_string(),
+        })
+    }
+}
+
+fn next_random_u64() -> u64 {
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    hasher.finish()
+}
+
+fn generate_id(prefix: &str) -> String {
+    let hi = next_random_u64();
+    let lo = next_random_u64();
+    format!("{prefix}_{hi:016x}{lo:08x}")
+}
+
+fn generate_fingerprint_seed() -> i64 {
+    // Keep seed positive and non-zero (0 is reserved for the default profile).
+    let raw = (next_random_u64() & (i64::MAX as u64)) as i64;
+    if raw == 0 { 1 } else { raw }
+}
+
+fn generate_bearer_token() -> String {
+    let a = next_random_u64();
+    let b = next_random_u64();
+    let c = next_random_u64();
+    let d = next_random_u64();
+    format!("{a:016x}{b:016x}{c:016x}{d:016x}")
 }
 
 fn normalize_ai_provider(provider: &str) -> Result<String, StorageError> {
@@ -1397,6 +3006,62 @@ mod tests {
     }
 
     #[test]
+    fn profile_import_is_transactional_idempotent_and_preserves_visit_times() {
+        let storage = Storage::open_in_memory().unwrap();
+        let bookmarks = vec![
+            ImportedBookmark {
+                url: "https://example.com/".into(),
+                title: "Example".into(),
+            },
+            ImportedBookmark {
+                url: "https://example.com/".into(),
+                title: "Duplicate".into(),
+            },
+        ];
+        let history = vec![ImportedHistoryEntry {
+            url: "https://example.com/".into(),
+            title: "Example visit".into(),
+            visited_at: 1_700_000_000,
+        }];
+
+        let first = storage.import_profile_records(&bookmarks, &history).unwrap();
+        assert_eq!(first.bookmarks_added, 1);
+        assert_eq!(first.bookmarks_skipped, 1);
+        assert_eq!(first.history_added, 1);
+        assert_eq!(first.history_skipped, 0);
+
+        let second = storage.import_profile_records(&bookmarks, &history).unwrap();
+        assert_eq!(second.bookmarks_added, 0);
+        assert_eq!(second.bookmarks_skipped, 2);
+        assert_eq!(second.history_added, 0);
+        assert_eq!(second.history_skipped, 1);
+
+        assert_eq!(storage.list_bookmarks().unwrap().len(), 1);
+        let imported_history = storage.list_history(None, 10).unwrap();
+        assert_eq!(imported_history.len(), 1);
+        assert_eq!(imported_history[0].visited_at, 1_700_000_000);
+    }
+
+    #[test]
+    fn profile_import_rejects_unsafe_urls_without_writing_any_records() {
+        let storage = Storage::open_in_memory().unwrap();
+        let result = storage.import_profile_records(
+            &[ImportedBookmark {
+                url: "javascript:alert(1)".into(),
+                title: "Unsafe".into(),
+            }],
+            &[ImportedHistoryEntry {
+                url: "https://example.com/".into(),
+                title: "Would be valid".into(),
+                visited_at: 1,
+            }],
+        );
+        assert!(matches!(result, Err(StorageError::InvalidImportUrl(_))));
+        assert!(storage.list_bookmarks().unwrap().is_empty());
+        assert!(storage.list_history(None, 10).unwrap().is_empty());
+    }
+
+    #[test]
     fn history_record_order_search_and_clear() {
         let storage = Storage::open_in_memory().expect("in-memory db");
 
@@ -1452,6 +3117,10 @@ mod tests {
                 translate_target_lang: "vi".to_string(),
                 active_ai_provider: "gemini".to_string(),
                 restore_session_on_startup: true,
+                tab_layout: "vertical".to_string(),
+                google_client_id: String::new(),
+                local_api_enabled: false,
+                local_api_port: 19845,
             }
         );
 
@@ -1465,6 +3134,12 @@ mod tests {
         storage.set_floating_video_button(false).unwrap();
         storage.set_translate_target_lang("ja").unwrap();
         storage.set_active_ai_provider("claude").unwrap();
+        storage.set_tab_layout("horizontal").unwrap();
+        storage
+            .set_google_client_id("123456.apps.googleusercontent.com")
+            .unwrap();
+        storage.set_local_api_enabled(true).unwrap();
+        storage.set_local_api_port(20000).unwrap();
 
         let updated = storage.get_settings().unwrap();
         assert_eq!(
@@ -1481,6 +3156,10 @@ mod tests {
                 translate_target_lang: "ja".to_string(),
                 active_ai_provider: "claude".to_string(),
                 restore_session_on_startup: true,
+                tab_layout: "horizontal".to_string(),
+                google_client_id: "123456.apps.googleusercontent.com".to_string(),
+                local_api_enabled: true,
+                local_api_port: 20000,
             }
         );
     }
@@ -1984,5 +3663,539 @@ mod tests {
 
         storage.clear_session_tabs().unwrap();
         assert!(storage.load_session_tabs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v5_settings_validation_clamping_and_getters() {
+        let temp = TempDb::new("v5_settings");
+        {
+            let storage = Storage::open(&temp.db_path).expect("open db");
+            assert_eq!(storage.get_tab_layout().unwrap(), "vertical");
+            assert_eq!(storage.get_google_client_id().unwrap(), "");
+            assert!(!storage.get_local_api_enabled().unwrap());
+            assert_eq!(storage.get_local_api_port().unwrap(), 19845);
+
+            assert!(storage.set_tab_layout("diagonal").is_err());
+            storage.set_tab_layout("  HORIZONTAL ").unwrap();
+            assert_eq!(storage.get_tab_layout().unwrap(), "horizontal");
+
+            storage.set_google_client_id("  client-id-123  ").unwrap();
+            assert_eq!(storage.get_google_client_id().unwrap(), "client-id-123");
+
+            storage.set_local_api_enabled(true).unwrap();
+            assert!(storage.get_local_api_enabled().unwrap());
+
+            // Port below 1024 clamps to 1024.
+            storage.set_local_api_port(80).unwrap();
+            assert_eq!(storage.get_local_api_port().unwrap(), 1024);
+
+            storage.set_local_api_port(65535).unwrap();
+            assert_eq!(storage.get_local_api_port().unwrap(), 65535);
+        }
+
+        let reopened = Storage::open(&temp.db_path).expect("reopen db");
+        let loaded = reopened.get_settings().unwrap();
+        assert_eq!(loaded.tab_layout, "horizontal");
+        assert_eq!(loaded.google_client_id, "client-id-123");
+        assert!(loaded.local_api_enabled);
+        assert_eq!(loaded.local_api_port, 65535);
+    }
+
+    #[test]
+    fn legacy_db_migration_adds_profile_id_and_preserves_rows() {
+        let temp = TempDb::new("legacy_migration");
+        std::fs::create_dir_all(temp.db_path.parent().unwrap()).unwrap();
+
+        // Create a legacy v4 database without `profile_id` on bookmarks, history, session_tabs.
+        {
+            let conn = Connection::open(&temp.db_path).expect("create legacy db");
+            conn.execute_batch(
+                "CREATE TABLE bookmarks (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url        TEXT NOT NULL UNIQUE,
+                    title      TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE history (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url        TEXT NOT NULL,
+                    title      TEXT NOT NULL,
+                    visited_at INTEGER NOT NULL
+                );
+                CREATE TABLE session_tabs (
+                    position  INTEGER PRIMARY KEY,
+                    url       TEXT NOT NULL,
+                    title     TEXT NOT NULL DEFAULT '',
+                    pinned    INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO bookmarks (id, url, title, created_at)
+                    VALUES (7, 'https://legacy.example', 'Legacy Bookmark', 1700000001);
+                INSERT INTO history (id, url, title, visited_at)
+                    VALUES (11, 'https://legacy.example/page', 'Legacy Visit', 1700000002);
+                INSERT INTO session_tabs (position, url, title, pinned, is_active)
+                    VALUES (0, 'https://legacy.example/tab', 'Legacy Tab', 1, 1);",
+            )
+            .expect("seed legacy schema");
+        }
+
+        // Open via Storage::open -> runs SCHEMA_SQL + run_migrations.
+        let storage = Storage::open(&temp.db_path).expect("migrate legacy db");
+
+        // Default profile exists automatically.
+        let default_profile = storage
+            .get_profile(DEFAULT_PROFILE_ID)
+            .unwrap()
+            .expect("default profile seeded");
+        assert_eq!(default_profile.name, "Default");
+        assert_eq!(default_profile.color, "#3b82f6");
+        assert_eq!(default_profile.fingerprint_seed, 0);
+
+        // Legacy rows are preserved under 'default' profile_id.
+        let bookmarks = storage.list_bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].id, 7);
+        assert_eq!(bookmarks[0].url, "https://legacy.example");
+
+        let history = storage.list_recent_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, 11);
+        assert_eq!(history[0].url, "https://legacy.example/page");
+
+        let tabs = storage.load_session_tabs().unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, "https://legacy.example/tab");
+        assert!(tabs[0].pinned);
+
+        // Verify migration indexes and that a second profile can bookmark the same URL and save position 0.
+        {
+            let conn = storage.lock_conn().unwrap();
+            let idx_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name IN ('idx_history_profile_visited', 'idx_bookmarks_profile')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_count, 2);
+        }
+
+        let work = storage
+            .create_profile(&NewProfileInput {
+                name: "Work".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        storage
+            .add_bookmark_for_profile(&work.id, "https://legacy.example", "Work Copy")
+            .expect("second profile can bookmark same URL after migration");
+        storage
+            .save_session_tabs_for_profile(
+                &work.id,
+                &[SessionTab {
+                    url: "https://work.example".to_string(),
+                    title: "Work Tab".to_string(),
+                    pinned: false,
+                    is_active: true,
+                }],
+            )
+            .expect("second profile can save position 0 tab after migration");
+
+        assert_eq!(storage.list_bookmarks().unwrap().len(), 1);
+        assert_eq!(storage.list_bookmarks_for_profile(&work.id).unwrap().len(), 1);
+        assert_eq!(storage.load_session_tabs().unwrap()[0].url, "https://legacy.example/tab");
+        assert_eq!(
+            storage.load_session_tabs_for_profile(&work.id).unwrap()[0].url,
+            "https://work.example"
+        );
+    }
+
+    #[test]
+    fn profiles_groups_clone_batch_create_and_cannot_delete_default() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+
+        // Cannot delete default profile.
+        assert!(matches!(
+            storage.delete_profile(DEFAULT_PROFILE_ID),
+            Err(StorageError::CannotDeleteDefaultProfile)
+        ));
+
+        let grp = storage
+            .create_profile_group("E-Commerce", Some("#10b981"))
+            .expect("create group");
+        assert_eq!(grp.name, "E-Commerce");
+        assert_eq!(grp.color, "#10b981");
+        assert_eq!(storage.list_profile_groups().unwrap().len(), 1);
+
+        let updated_grp = storage
+            .update_profile_group(&grp.id, "Stores", "#f59e0b")
+            .unwrap()
+            .expect("updated group");
+        assert_eq!(updated_grp.name, "Stores");
+        assert_eq!(updated_grp.color, "#f59e0b");
+
+        let p1 = storage
+            .create_profile(&NewProfileInput {
+                name: "Shop US".to_string(),
+                group_id: Some(grp.id.clone()),
+                tags: vec!["us".to_string(), "vip".to_string()],
+                color: Some("#ec4899".to_string()),
+                notes: Some("Primary store account".to_string()),
+                proxy_id: None,
+                fingerprint_seed: None,
+                fingerprint_json: Some(r#"{"os":"windows","cores":8}"#.to_string()),
+                sync_enabled: true,
+            })
+            .expect("create p1");
+        assert_ne!(p1.fingerprint_seed, 0);
+        assert_eq!(p1.tags, vec!["us", "vip"]);
+        assert!(p1.sync_enabled);
+        assert!(p1.last_opened_at.is_none());
+
+        assert!(storage.touch_last_opened(&p1.id).unwrap());
+        let p1_opened = storage.get_profile(&p1.id).unwrap().unwrap();
+        assert!(p1_opened.last_opened_at.is_some());
+
+        // Clone gets a fresh id and fresh fingerprint_seed while preserving settings.
+        let cloned = storage
+            .clone_profile(&p1.id, "Shop US Clone")
+            .expect("clone p1");
+        assert_ne!(cloned.id, p1.id);
+        assert_ne!(cloned.fingerprint_seed, p1.fingerprint_seed);
+        assert_eq!(cloned.name, "Shop US Clone");
+        assert_eq!(cloned.group_id, p1.group_id);
+        assert_eq!(cloned.tags, p1.tags);
+        assert_eq!(cloned.fingerprint_json, p1.fingerprint_json);
+        assert!(cloned.last_opened_at.is_none());
+
+        // Update profile fields including clearing group_id to None.
+        let p1_updated = storage
+            .update_profile(
+                &p1.id,
+                &UpdateProfileInput {
+                    name: Some("Shop US Renamed".to_string()),
+                    group_id: Some(None),
+                    sync_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1_updated.name, "Shop US Renamed");
+        assert!(p1_updated.group_id.is_none());
+        assert!(!p1_updated.sync_enabled);
+
+        // Batch create 3 profiles with unique IDs and seeds.
+        let batch = storage
+            .batch_create_profiles(
+                "Worker",
+                3,
+                &NewProfileInput {
+                    group_id: Some(grp.id.clone()),
+                    tags: vec!["batch".to_string()],
+                    ..Default::default()
+                },
+            )
+            .expect("batch create");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].name, "Worker 1");
+        assert_eq!(batch[1].name, "Worker 2");
+        assert_eq!(batch[2].name, "Worker 3");
+        assert_ne!(batch[0].id, batch[1].id);
+        assert_ne!(batch[1].fingerprint_seed, batch[2].fingerprint_seed);
+
+        // Deleting a group sets member profiles' group_id to NULL via ON DELETE SET NULL.
+        assert!(storage.delete_profile_group(&grp.id).unwrap());
+        let cloned_after_grp_del = storage.get_profile(&cloned.id).unwrap().unwrap();
+        assert!(cloned_after_grp_del.group_id.is_none());
+
+        // Deleting a non-default profile succeeds.
+        assert!(storage.delete_profile(&cloned.id).unwrap());
+        assert!(storage.get_profile(&cloned.id).unwrap().is_none());
+
+        // Default profile is always listed first.
+        let all = storage.list_profiles().unwrap();
+        assert_eq!(all[0].id, DEFAULT_PROFILE_ID);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn proxy_crud_dpapi_password_roundtrip_and_redacted_debug() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        let plaintext_pw = "super-secret-proxy-pass-9911";
+
+        let created = storage
+            .create_proxy(
+                "US Residential",
+                "SOCKS5",
+                "proxy.example.com",
+                1080,
+                "alice",
+                Some(plaintext_pw),
+            )
+            .expect("create proxy");
+        assert_eq!(created.scheme, "socks5");
+        assert_eq!(created.port, 1080);
+        assert!(created.has_password);
+
+        // Verify raw SQLite blob is DPAPI-encrypted (never contains plaintext).
+        {
+            let conn = storage.lock_conn().unwrap();
+            let raw_blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT password_enc FROM proxies WHERE id = ?1",
+                    params![created.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!raw_blob.is_empty());
+            assert!(
+                !raw_blob
+                    .windows(plaintext_pw.len())
+                    .any(|w| w == plaintext_pw.as_bytes()),
+                "proxies.password_enc must never contain plaintext password bytes"
+            );
+        }
+
+        // Secret getter decrypts password and redacts Debug output.
+        let secret = storage
+            .get_proxy_secret(&created.id)
+            .unwrap()
+            .expect("secret exists");
+        assert_eq!(secret.password, plaintext_pw);
+        let debug_str = format!("{secret:?}");
+        assert!(!debug_str.contains(plaintext_pw));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Update with None preserves existing encrypted password.
+        let updated = storage
+            .update_proxy(
+                &created.id,
+                "US Resi Updated",
+                "http",
+                "proxy2.example.com",
+                8080,
+                "alice",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(updated.has_password);
+        assert_eq!(updated.scheme, "http");
+        assert_eq!(
+            storage.get_proxy_secret(&created.id).unwrap().unwrap().password,
+            plaintext_pw
+        );
+
+        // Update health telemetry.
+        assert!(
+            storage
+                .update_proxy_health(&created.id, "203.0.113.42", "US", "America/New_York", Some(45))
+                .unwrap()
+        );
+        let pub_after_health = storage.get_proxy_public(&created.id).unwrap().unwrap();
+        assert_eq!(pub_after_health.last_ip, "203.0.113.42");
+        assert_eq!(pub_after_health.last_country, "US");
+        assert_eq!(pub_after_health.last_timezone, "America/New_York");
+        assert_eq!(pub_after_health.last_latency_ms, Some(45));
+
+        // Update with Some("") clears password_enc.
+        let cleared = storage
+            .update_proxy(
+                &created.id,
+                "US Resi No Auth",
+                "http",
+                "proxy2.example.com",
+                8080,
+                "",
+                Some(""),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!cleared.has_password);
+        assert!(
+            storage
+                .get_proxy_secret(&created.id)
+                .unwrap()
+                .unwrap()
+                .password
+                .is_empty()
+        );
+
+        assert_eq!(storage.list_proxies_public().unwrap().len(), 1);
+        assert!(storage.delete_proxy(&created.id).unwrap());
+        assert!(storage.list_proxies_public().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scoped_history_bookmarks_and_session_tabs_isolation() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        let work = storage
+            .create_profile(&NewProfileInput {
+                name: "Work".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Bookmarks are isolated between 'default' and 'work'.
+        storage
+            .add_bookmark("https://shared.example", "Default Title")
+            .unwrap();
+        storage
+            .add_bookmark_for_profile(&work.id, "https://shared.example", "Work Title")
+            .unwrap();
+        storage
+            .add_bookmark_for_profile(&work.id, "https://work-only.example", "Work Only")
+            .unwrap();
+
+        assert_eq!(storage.list_bookmarks().unwrap().len(), 1);
+        assert_eq!(storage.list_bookmarks().unwrap()[0].title, "Default Title");
+        assert!(!storage.is_bookmarked("https://work-only.example").unwrap());
+
+        let work_bookmarks = storage.list_bookmarks_for_profile(&work.id).unwrap();
+        assert_eq!(work_bookmarks.len(), 2);
+        assert!(storage
+            .is_bookmarked_for_profile(&work.id, "https://work-only.example")
+            .unwrap());
+
+        // History is isolated between 'default' and 'work'.
+        storage
+            .record_visit("https://default-news.example", "Default News")
+            .unwrap();
+        storage
+            .record_visit_for_profile(&work.id, "https://work-docs.example", "Work Docs")
+            .unwrap();
+
+        assert_eq!(storage.list_recent_history(10).unwrap().len(), 1);
+        assert_eq!(
+            storage.list_recent_history(10).unwrap()[0].url,
+            "https://default-news.example"
+        );
+        assert!(storage.search_history("Work Docs", 10).unwrap().is_empty());
+
+        let work_hist = storage.search_history_for_profile(&work.id, "Docs", 10).unwrap();
+        assert_eq!(work_hist.len(), 1);
+        assert_eq!(work_hist[0].url, "https://work-docs.example");
+
+        // Clearing work history does not affect default profile history.
+        storage.clear_history_for_profile(&work.id).unwrap();
+        assert!(storage
+            .list_history_for_profile(&work.id, None, 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(storage.list_recent_history(10).unwrap().len(), 1);
+
+        // Session tabs are isolated between profiles.
+        storage
+            .save_session_tabs(&[SessionTab {
+                url: "https://default.tab".to_string(),
+                title: "Default".to_string(),
+                pinned: false,
+                is_active: true,
+            }])
+            .unwrap();
+        storage
+            .save_session_tabs_for_profile(
+                &work.id,
+                &[SessionTab {
+                    url: "https://work.tab".to_string(),
+                    title: "Work".to_string(),
+                    pinned: true,
+                    is_active: true,
+                }],
+            )
+            .unwrap();
+
+        assert_eq!(storage.load_session_tabs().unwrap()[0].url, "https://default.tab");
+        assert_eq!(
+            storage.load_session_tabs_for_profile(&work.id).unwrap()[0].url,
+            "https://work.tab"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sync_account_dpapi_tokens_tombstones_and_api_token_roundtrip() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        let refresh = "1//0gRefreshTokenSuperSecretXYZ";
+        let access = "ya29.a0AccessTokenSuperSecretABC";
+
+        let public = storage
+            .upsert_sync_account(&UpsertSyncAccountInput {
+                provider: "google_drive".to_string(),
+                email: "alice@example.com".to_string(),
+                display_name: "Alice".to_string(),
+                avatar_url: "https://example.com/avatar.png".to_string(),
+                refresh_token: Some(refresh.to_string()),
+                access_token: Some(access.to_string()),
+                expires_at: 1_800_000_000,
+                passphrase_salt: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                last_sync_at: Some(1_799_000_000),
+            })
+            .expect("upsert sync account");
+        assert_eq!(public.email, "alice@example.com");
+        assert!(public.has_refresh_token);
+        assert!(public.has_access_token);
+        assert!(public.has_passphrase_salt);
+
+        // Verify raw blobs in SQLite do not contain plaintext tokens.
+        {
+            let conn = storage.lock_conn().unwrap();
+            let (raw_refresh, raw_access): (Vec<u8>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT refresh_token_enc, access_token_enc FROM sync_accounts WHERE provider = 'google_drive'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(!raw_refresh.windows(refresh.len()).any(|w| w == refresh.as_bytes()));
+            assert!(!raw_access.windows(access.len()).any(|w| w == access.as_bytes()));
+        }
+
+        // Secret getter decrypts tokens and redacts Debug output.
+        let secret = storage
+            .get_sync_account_secret("google_drive")
+            .unwrap()
+            .expect("secret exists");
+        assert_eq!(secret.refresh_token, refresh);
+        assert_eq!(secret.access_token, access);
+        assert_eq!(secret.passphrase_salt.as_deref(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+        let debug_str = format!("{secret:?}");
+        assert!(!debug_str.contains(refresh));
+        assert!(!debug_str.contains(access));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Clear sync account removes it.
+        assert!(storage.clear_sync_account("google_drive").unwrap());
+        assert!(storage.get_sync_account_public("google_drive").unwrap().is_none());
+
+        // Tombstones record, list_since, and prune.
+        let t1 = storage
+            .record_sync_tombstone("bookmark", "https://deleted.example", DEFAULT_PROFILE_ID)
+            .unwrap();
+        let t2 = storage
+            .record_sync_tombstone("profile", "prf_123", "prf_123")
+            .unwrap();
+        let listed = storage.list_sync_tombstones_since(0).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&t1));
+        assert!(listed.contains(&t2));
+
+        let pruned = storage
+            .prune_sync_tombstones_before(t1.deleted_at + 10)
+            .unwrap();
+        assert_eq!(pruned, 2);
+        assert!(storage.list_sync_tombstones_since(0).unwrap().is_empty());
+
+        // Local API token DPAPI persistence & rotation.
+        let tok1 = storage.get_or_create_dpapi_token("local_api").unwrap();
+        assert_eq!(tok1.len(), 64);
+        let tok2 = storage.get_or_create_dpapi_token("local_api").unwrap();
+        assert_eq!(tok1, tok2);
+        let tok3 = storage.rotate_dpapi_token("local_api").unwrap();
+        assert_eq!(tok3.len(), 64);
+        assert_ne!(tok1, tok3);
+        assert_eq!(storage.get_or_create_dpapi_token("local_api").unwrap(), tok3);
     }
 }

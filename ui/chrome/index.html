@@ -6,9 +6,10 @@
   <title>BrowserRust Chrome</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
+<body class="layout-vertical">
+  <div id="profile-accent-bar" class="profile-accent-bar" aria-hidden="true"></div>
   <div id="chrome-root" class="chrome-root">
-    <!-- Tab Bar (36px) -->
+    <!-- Horizontal Tab Bar (36px, visible in layout-horizontal) -->
     <header id="tab-bar" class="tab-bar" role="tablist" aria-label="Browser tabs">
       <div id="tab-list" class="tab-list"></div>
       <button
@@ -40,9 +41,22 @@
       </button>
     </header>
 
-    <!-- Navigation Toolbar (40px) -->
+    <!-- Navigation Toolbar (44px in vertical layout, 40px in horizontal layout) -->
     <nav id="nav-toolbar" class="nav-toolbar" aria-label="Navigation toolbar">
       <div class="nav-group">
+        <button
+          id="btn-toolbar-sidebar-toggle"
+          class="icon-btn vertical-only-btn"
+          type="button"
+          title="Collapse or expand sidebar"
+          aria-label="Toggle sidebar"
+          aria-pressed="false"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M6 2.5v11" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+        </button>
         <button
           id="btn-back"
           class="icon-btn"
@@ -94,6 +108,15 @@
         />
         <div class="omnibox-actions">
           <button
+            id="btn-command-palette"
+            class="omnibox-kbd-btn"
+            type="button"
+            title="Command Palette (Ctrl+K)"
+            aria-label="Open Command Palette"
+          >
+            Ctrl+K
+          </button>
+          <button
             id="btn-omnibox-ai"
             class="omnibox-ai-btn"
             type="button"
@@ -138,6 +161,32 @@
       </form>
 
       <div class="utility-group">
+        <div id="split-view-pill" class="split-view-pill hidden" role="status" aria-label="Split View active">
+          <span class="split-view-pill-label">Split</span>
+          <button
+            id="btn-split-view-close"
+            class="split-view-pill-close"
+            type="button"
+            title="Close Split View"
+            aria-label="Close Split View"
+          >
+            &times;
+          </button>
+        </div>
+        <button
+          id="btn-split-view"
+          class="icon-btn"
+          type="button"
+          title="Toggle Split View"
+          aria-label="Toggle Split View"
+          aria-pressed="false"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M8 2.5v11" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+        </button>
+
         <button
           id="btn-adblock"
           class="adblock-badge is-on"
@@ -175,6 +224,32 @@
             <rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.4" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.4" />
             <path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.3-1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
           </svg>
+        </button>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <button
+          id="btn-panel-profiles"
+          class="profile-pill-btn"
+          type="button"
+          title="Profile Manager"
+          aria-label="Open Profile Manager"
+          aria-expanded="false"
+          aria-controls="chrome-drawer"
+        >
+          <span id="toolbar-profile-dot" class="profile-accent-dot" aria-hidden="true"></span>
+          <span id="toolbar-profile-name" class="profile-pill-name">Default</span>
+        </button>
+
+        <button
+          id="btn-sync-chip"
+          class="sync-chip-btn"
+          type="button"
+          title="Google Sync status — click to open Sync settings"
+          aria-label="Google Sync status"
+        >
+          <span id="toolbar-sync-dot" class="sync-status-dot" aria-hidden="true"></span>
+          <span id="toolbar-sync-label" class="sync-chip-label">Sync</span>
         </button>
 
         <div class="toolbar-divider" aria-hidden="true"></div>
@@ -279,6 +354,119 @@
         </button>
       </div>
     </nav>
+
+    <!-- Left Vertical Sidebar (240px expanded / 56px collapsed, visible in layout-vertical) -->
+    <aside id="vertical-sidebar" class="vertical-sidebar" aria-label="Tabs and workspace sidebar">
+      <div class="sidebar-profile-header">
+        <button
+          id="btn-sidebar-profile-switch"
+          class="sidebar-profile-btn"
+          type="button"
+          title="Open Profile Manager"
+          aria-label="Switch or manage profiles"
+        >
+          <span id="sidebar-profile-dot" class="profile-accent-dot" aria-hidden="true"></span>
+          <span id="sidebar-profile-name" class="sidebar-profile-name">Default</span>
+          <span id="sidebar-incognito-tag" class="sidebar-incognito-tag hidden">Private</span>
+        </button>
+        <button
+          id="btn-sidebar-collapse"
+          class="icon-btn sidebar-collapse-btn"
+          type="button"
+          title="Collapse sidebar"
+          aria-label="Collapse sidebar"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+            <path d="M10 3.5L5.5 8 10 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-new-tab-wrap">
+        <button
+          id="btn-sidebar-new-tab"
+          class="sidebar-new-tab-btn"
+          type="button"
+          title="New Tab (Ctrl+T)"
+          aria-label="New Tab"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span class="sidebar-label">New Tab</span>
+        </button>
+      </div>
+
+      <div id="vertical-pinned-tabs" class="vertical-pinned-tabs hidden" role="tablist" aria-label="Pinned tabs"></div>
+
+      <div id="vertical-tab-list" class="vertical-tab-list" role="tablist" aria-label="Open tabs"></div>
+
+      <div class="sidebar-footer-rail">
+        <button
+          id="btn-sidebar-profiles"
+          class="sidebar-rail-btn"
+          type="button"
+          title="Profile Manager"
+          aria-label="Profile Manager"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <circle cx="8" cy="5.2" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M3 13.2c.6-2.5 2.5-3.8 5-3.8s4.4 1.3 5 3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span class="sidebar-label">Profiles</span>
+        </button>
+        <button
+          id="btn-sidebar-split"
+          class="sidebar-rail-btn"
+          type="button"
+          title="Toggle Split View"
+          aria-label="Toggle Split View"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M8 2.5v11" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+          <span class="sidebar-label">Split View</span>
+        </button>
+        <button
+          id="btn-sidebar-sync"
+          class="sidebar-rail-btn"
+          type="button"
+          title="Google Sync"
+          aria-label="Google Sync"
+        >
+          <span id="sidebar-sync-dot" class="sync-status-dot" aria-hidden="true"></span>
+          <span id="sidebar-sync-label" class="sidebar-label">Sync</span>
+        </button>
+        <button
+          id="btn-sidebar-incognito"
+          class="sidebar-rail-btn"
+          type="button"
+          title="New Private Window (Ctrl+Shift+N)"
+          aria-label="New Private Window"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M2.5 8.5h11M4.5 8.5l1-4.5h5l1 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="5.5" cy="11.5" r="1.5" fill="none" stroke="currentColor" stroke-width="1.3" />
+            <circle cx="10.5" cy="11.5" r="1.5" fill="none" stroke="currentColor" stroke-width="1.3" />
+          </svg>
+          <span class="sidebar-label">Private</span>
+        </button>
+        <button
+          id="btn-sidebar-settings"
+          class="sidebar-rail-btn"
+          type="button"
+          title="Settings"
+          aria-label="Settings"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span class="sidebar-label">Settings</span>
+        </button>
+      </div>
+    </aside>
 
     <!-- Find in Page Bar (40px when open) -->
     <div id="find-bar" class="find-bar hidden" role="search" aria-label="Find in page">
@@ -531,6 +719,28 @@
 
           <div class="setting-row">
             <div class="setting-info">
+              <div class="setting-label">Tab Layout</div>
+              <div class="setting-desc">Switch between modern Vertical Tabs (default) and classic Horizontal Tabs.</div>
+            </div>
+            <select id="setting-tab-layout" class="setting-select" aria-label="Tab Layout">
+              <option value="vertical">Vertical Tabs (Default)</option>
+              <option value="horizontal">Horizontal Tabs</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Collapse Vertical Sidebar</div>
+              <div class="setting-desc">Shrink the left tab sidebar to a compact 56px icon rail.</div>
+            </div>
+            <label class="toggle-switch" aria-label="Collapse Vertical Sidebar Toggle">
+              <input id="setting-sidebar-collapsed" type="checkbox" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
               <div class="setting-label">Chrome Theme</div>
               <div class="setting-desc">Switch between dark, light, or system appearance.</div>
             </div>
@@ -771,6 +981,366 @@
               </div>
             </div>
           </div>
+
+          <!-- v5: Google Account & E2E Encrypted Drive Sync -->
+          <div id="setting-sync-section" class="setting-row setting-row-stack v5-setting-card">
+            <div class="setting-row-top">
+              <div class="setting-info">
+                <div class="setting-ai-title-row">
+                  <div class="setting-label">Google Account &amp; E2E Cloud Sync</div>
+                  <span id="sync-status-badge" class="v5-status-pill is-muted">Not signed in</span>
+                </div>
+                <div class="setting-desc">
+                  End-to-end encrypted with ChaCha20-Poly1305 in your private Google Drive appDataFolder. Only profiles with Sync Enabled are uploaded.
+                </div>
+              </div>
+              <div class="v5-btn-group">
+                <button id="btn-google-signin" class="btn-primary" type="button">
+                  Sign in with Google
+                </button>
+                <button id="btn-google-signout" class="btn-secondary btn-danger-text hidden" type="button">
+                  Sign Out
+                </button>
+              </div>
+            </div>
+
+            <div id="sync-account-card" class="sync-account-card hidden">
+              <div id="sync-avatar" class="sync-avatar" aria-hidden="true">G</div>
+              <div class="sync-account-meta">
+                <div id="sync-account-name" class="sync-account-name"></div>
+                <div id="sync-account-email" class="sync-account-email"></div>
+              </div>
+              <div id="sync-last-synced" class="sync-last-synced">Never synced</div>
+            </div>
+
+            <div class="setting-ai-grid">
+              <div class="setting-ai-field">
+                <div class="setting-ai-label-row">
+                  <span class="setting-ai-field-label">Google OAuth Client ID (Desktop App)</span>
+                  <span id="sync-client-id-state" class="setting-ai-key-hint">Not configured</span>
+                </div>
+                <div class="setting-ai-inline-row">
+                  <input
+                    id="setting-google-client-id"
+                    class="drawer-search-input setting-ai-input"
+                    type="text"
+                    spellcheck="false"
+                    placeholder="1234567890-xxxx.apps.googleusercontent.com"
+                    aria-label="Google OAuth Client ID"
+                  />
+                  <button id="btn-save-google-client-id" class="btn-secondary" type="button">
+                    Save Client ID
+                  </button>
+                </div>
+                <div class="setting-desc">
+                  Create a Desktop App OAuth 2.0 Client ID in Google Cloud Console with Drive <code>drive.appdata</code> scope (PKCE loopback, no client secret needed).
+                </div>
+              </div>
+
+              <div class="setting-ai-field">
+                <span class="setting-ai-field-label">E2E Sync Passphrase</span>
+                <div class="setting-ai-inline-row">
+                  <input
+                    id="setting-sync-passphrase"
+                    class="drawer-search-input setting-ai-input"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="Enter your local encryption passphrase"
+                    aria-label="E2E Sync Passphrase"
+                  />
+                  <button id="btn-sync-now" class="btn-primary" type="button">
+                    Sync Now
+                  </button>
+                </div>
+                <div id="sync-result-banner" class="setting-filter-status hidden" aria-live="polite"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- v5: Import Browser Data & Google Takeout -->
+          <div id="setting-import-section" class="setting-row setting-row-stack v5-setting-card">
+            <div class="setting-row-top">
+              <div class="setting-info">
+                <div class="setting-label">Import Browser Data &amp; Google Takeout</div>
+                <div class="setting-desc">
+                  Read-only import of bookmarks &amp; history from local Chrome, Edge, or CocCoc profiles into the active BrowserRust profile.
+                </div>
+              </div>
+              <button id="btn-scan-browsers" class="btn-secondary" type="button">
+                Scan Installed Browsers
+              </button>
+            </div>
+
+            <div id="import-sources-list" class="v5-mini-list"></div>
+            <div id="import-preview-card" class="v5-preview-card hidden"></div>
+
+            <div class="setting-ai-field">
+              <span class="setting-ai-field-label">Google Takeout History (BrowserHistory.json)</span>
+              <div class="setting-ai-inline-row">
+                <input
+                  id="setting-takeout-path"
+                  class="drawer-search-input setting-ai-input"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="C:\Users\...\Takeout\Chrome\BrowserHistory.json"
+                  aria-label="Google Takeout BrowserHistory.json path"
+                />
+                <button id="btn-import-takeout" class="btn-secondary" type="button">
+                  Import Takeout
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- v5: Local Automation API (Playwright / Puppeteer CDP) -->
+          <div id="setting-local-api-section" class="setting-row setting-row-stack v5-setting-card">
+            <div class="setting-row-top">
+              <div class="setting-info">
+                <div class="setting-ai-title-row">
+                  <div class="setting-label">Local Automation API (Playwright / Puppeteer CDP)</div>
+                  <span id="local-api-status-badge" class="v5-status-pill is-muted">Stopped</span>
+                </div>
+                <div class="setting-desc">
+                  Loopback-only (<code>127.0.0.1</code>) REST API to start/stop isolated profiles and obtain CDP WebSocket URLs.
+                </div>
+              </div>
+              <label class="toggle-switch" aria-label="Enable Local Automation API">
+                <input id="setting-local-api-enabled" type="checkbox" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-ai-grid">
+              <div class="setting-ai-inline-row">
+                <span class="setting-ai-field-label">Port</span>
+                <input
+                  id="setting-local-api-port"
+                  class="setting-number-input"
+                  type="number"
+                  min="1024"
+                  max="65535"
+                  value="19995"
+                  aria-label="Local API Port"
+                />
+                <button id="btn-save-local-api" class="btn-secondary" type="button">
+                  Apply API Config
+                </button>
+                <span id="local-api-endpoint-hint" class="setting-ai-key-hint">http://127.0.0.1:19995</span>
+              </div>
+
+              <div class="setting-ai-field">
+                <span class="setting-ai-field-label">Bearer Token</span>
+                <div class="setting-ai-inline-row">
+                  <input
+                    id="local-api-token-display"
+                    class="drawer-search-input setting-ai-input v5-mono-input"
+                    type="text"
+                    readonly
+                    value="Not generated"
+                    aria-label="Local API Bearer Token"
+                  />
+                  <button id="btn-copy-local-api-token" class="btn-secondary" type="button">
+                    Copy
+                  </button>
+                  <button id="btn-rotate-local-api-token" class="btn-secondary" type="button">
+                    Rotate / Reveal Token
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- v5: Profile Manager Dashboard Panel (#panel-profiles, GPM-style) -->
+      <div id="panel-profiles" class="drawer-panel hidden" role="region" aria-label="Profile Manager">
+        <div class="drawer-header pm-header">
+          <div class="pm-header-left">
+            <h2 class="drawer-title">Profile Manager</h2>
+            <div class="pm-subtabs" role="tablist" aria-label="Profile Manager sections">
+              <button id="pm-tab-profiles" class="pm-subtab-btn is-active" type="button" role="tab" aria-selected="true" data-pm-tab="profiles">
+                Profiles
+              </button>
+              <button id="pm-tab-proxies" class="pm-subtab-btn" type="button" role="tab" aria-selected="false" data-pm-tab="proxies">
+                Proxies
+              </button>
+              <button id="pm-tab-groups" class="pm-subtab-btn" type="button" role="tab" aria-selected="false" data-pm-tab="groups">
+                Groups
+              </button>
+              <button id="pm-tab-cookies" class="pm-subtab-btn" type="button" role="tab" aria-selected="false" data-pm-tab="cookies">
+                Cookies &amp; Backup
+              </button>
+            </div>
+          </div>
+          <div class="drawer-header-actions">
+            <button id="btn-pm-new-profile" class="btn-primary" type="button">+ New Profile</button>
+            <button id="btn-pm-batch-toggle" class="btn-secondary" type="button">Batch Create</button>
+            <button class="icon-btn drawer-close-btn" type="button" data-close-drawer title="Close (Esc)" aria-label="Close drawer">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Sub-tab: Profiles List & Inline Editor -->
+        <div id="pm-pane-profiles" class="pm-pane">
+          <div id="pm-batch-bar" class="pm-batch-bar hidden">
+            <input id="pm-batch-prefix" class="drawer-search-input" type="text" placeholder="Prefix (e.g. Shop)" aria-label="Batch profile prefix" />
+            <input id="pm-batch-count" class="setting-number-input" type="number" min="1" max="50" value="5" aria-label="Batch profile count" />
+            <select id="pm-batch-group" class="setting-select" aria-label="Batch profile group">
+              <option value="">No group</option>
+            </select>
+            <button id="btn-pm-batch-submit" class="btn-primary" type="button">Create Batch</button>
+            <button id="btn-pm-batch-cancel" class="btn-secondary" type="button">Cancel</button>
+          </div>
+
+          <div class="pm-toolbar">
+            <input
+              id="pm-search-input"
+              class="drawer-search-input pm-search-input"
+              type="search"
+              placeholder="Search profiles by name, tag, or notes..."
+              aria-label="Search profiles"
+            />
+            <div id="pm-group-pills" class="pm-group-pills" role="group" aria-label="Filter by group"></div>
+          </div>
+
+          <!-- Inline Create/Edit Profile & Fingerprint Editor -->
+          <div id="pm-editor" class="pm-editor hidden" role="form" aria-label="Profile editor">
+            <div class="pm-editor-header">
+              <h3 id="pm-editor-title" class="pm-editor-title">Create Profile</h3>
+              <button id="btn-pm-editor-cancel" class="btn-secondary" type="button">Back to List</button>
+            </div>
+            <div class="pm-editor-columns">
+              <div class="pm-editor-col">
+                <label class="pm-field">
+                  <span class="setting-ai-field-label">Profile Name</span>
+                  <input id="pm-edit-name" class="drawer-search-input pm-input-full" type="text" placeholder="e.g. Store Account 01" />
+                </label>
+                <div class="pm-field-row">
+                  <label class="pm-field">
+                    <span class="setting-ai-field-label">Group</span>
+                    <select id="pm-edit-group" class="setting-select pm-input-full">
+                      <option value="">No group</option>
+                    </select>
+                  </label>
+                  <label class="pm-field">
+                    <span class="setting-ai-field-label">Proxy</span>
+                    <select id="pm-edit-proxy" class="setting-select pm-input-full">
+                      <option value="">Direct (No Proxy)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="pm-field">
+                  <span class="setting-ai-field-label">Accent Color</span>
+                  <div id="pm-color-swatches" class="pm-color-swatches" role="radiogroup" aria-label="Profile accent color"></div>
+                </div>
+                <label class="pm-field">
+                  <span class="setting-ai-field-label">Tags (comma-separated)</span>
+                  <input id="pm-edit-tags" class="drawer-search-input pm-input-full" type="text" placeholder="e-commerce, us, warm" />
+                </label>
+                <label class="pm-field">
+                  <span class="setting-ai-field-label">Notes</span>
+                  <textarea id="pm-edit-notes" class="pm-textarea" rows="2" placeholder="Account notes, login hints..."></textarea>
+                </label>
+                <label class="ai-context-toggle">
+                  <input id="pm-edit-sync" type="checkbox" />
+                  <span>Include this profile in E2E Cloud Sync (bookmarks &amp; history only)</span>
+                </label>
+              </div>
+
+              <div class="pm-editor-col pm-fp-col">
+                <div class="pm-fp-header">
+                  <span class="setting-ai-field-label">Anti-Detect Fingerprint</span>
+                  <div class="v5-btn-group">
+                    <input id="pm-edit-seed" class="setting-number-input pm-seed-input" type="number" min="1" placeholder="Seed" aria-label="Fingerprint seed" />
+                    <button id="btn-pm-randomize-fp" class="btn-secondary" type="button">Randomize Fingerprint</button>
+                  </div>
+                </div>
+                <div id="pm-fp-preview" class="pm-fp-preview"></div>
+              </div>
+            </div>
+            <div class="pm-editor-footer">
+              <button id="btn-pm-editor-save" class="btn-primary" type="button">Save Profile</button>
+            </div>
+          </div>
+
+          <div id="pm-profiles-list" class="drawer-list pm-profiles-list"></div>
+        </div>
+
+        <!-- Sub-tab: Proxies -->
+        <div id="pm-pane-proxies" class="pm-pane hidden">
+          <div class="pm-proxy-add-bar">
+            <input id="pm-proxy-name" class="drawer-search-input pm-proxy-name-input" type="text" placeholder="Proxy label (e.g. US Resi 01)" aria-label="Proxy name" />
+            <input id="pm-proxy-raw" class="drawer-search-input pm-proxy-raw-input" type="text" spellcheck="false" placeholder="http://user:pass@host:port or host:port:user:pass or socks5://..." aria-label="Proxy connection string" />
+            <button id="btn-pm-add-proxy" class="btn-primary" type="button">Add Proxy</button>
+          </div>
+          <div id="pm-proxies-list" class="drawer-list"></div>
+        </div>
+
+        <!-- Sub-tab: Groups -->
+        <div id="pm-pane-groups" class="pm-pane hidden">
+          <div class="pm-proxy-add-bar">
+            <input id="pm-group-name" class="drawer-search-input pm-proxy-raw-input" type="text" placeholder="Group name (e.g. Ads Accounts)" aria-label="Group name" />
+            <input id="pm-group-color" class="pm-color-input" type="color" value="#3b82f6" aria-label="Group color" />
+            <button id="btn-pm-add-group" class="btn-primary" type="button">Create Group</button>
+          </div>
+          <div id="pm-groups-list" class="drawer-list"></div>
+        </div>
+
+        <!-- Sub-tab: Cookies & .brprofile Backup -->
+        <div id="pm-pane-cookies" class="pm-pane pm-cookies-pane hidden">
+          <div class="pm-cookies-grid">
+            <div class="pm-subcard">
+              <h3 class="pm-subcard-title">Import Cookies into Profile</h3>
+              <div class="pm-field-row">
+                <label class="pm-field">
+                  <span class="setting-ai-field-label">Target Profile</span>
+                  <select id="pm-cookie-profile" class="setting-select pm-input-full"></select>
+                </label>
+                <label class="pm-field">
+                  <span class="setting-ai-field-label">Format</span>
+                  <select id="pm-cookie-format" class="setting-select pm-input-full">
+                    <option value="json">JSON (EditThisCookie / Playwright)</option>
+                    <option value="netscape">Netscape (.txt)</option>
+                  </select>
+                </label>
+              </div>
+              <textarea id="pm-cookie-content" class="pm-textarea pm-cookie-textarea" rows="5" spellcheck="false" placeholder="Paste JSON cookie array or Netscape cookies.txt lines..."></textarea>
+              <div class="pm-subcard-actions">
+                <button id="btn-pm-import-cookies" class="btn-primary" type="button">Import Cookies</button>
+              </div>
+            </div>
+
+            <div class="pm-subcard">
+              <h3 class="pm-subcard-title">Encrypted Backup (.brprofile)</h3>
+              <div class="pm-field">
+                <span class="setting-ai-field-label">Export Profile</span>
+                <select id="pm-backup-export-profile" class="setting-select pm-input-full"></select>
+              </div>
+              <div class="pm-field-row">
+                <input id="pm-backup-export-path" class="drawer-search-input pm-input-full" type="text" spellcheck="false" placeholder="C:\Backups\profile.brprofile" aria-label="Export destination path" />
+                <input id="pm-backup-export-pass" class="drawer-search-input pm-input-full" type="password" autocomplete="off" placeholder="Backup passphrase" aria-label="Export passphrase" />
+              </div>
+              <div class="pm-subcard-actions">
+                <button id="btn-pm-export-backup" class="btn-secondary" type="button">Export .brprofile</button>
+              </div>
+
+              <div class="pm-subcard-divider"></div>
+
+              <div class="pm-field">
+                <span class="setting-ai-field-label">Import .brprofile Backup</span>
+                <div class="pm-field-row">
+                  <input id="pm-backup-import-path" class="drawer-search-input pm-input-full" type="text" spellcheck="false" placeholder="C:\Backups\profile.brprofile" aria-label="Import source path" />
+                  <input id="pm-backup-import-pass" class="drawer-search-input pm-input-full" type="password" autocomplete="off" placeholder="Backup passphrase" aria-label="Import passphrase" />
+                </div>
+              </div>
+              <div class="pm-subcard-actions">
+                <button id="btn-pm-import-backup" class="btn-primary" type="button">Import .brprofile</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -843,13 +1413,50 @@
 
     <!-- Tab Context Menu -->
     <div id="tab-context-menu" class="tab-context-menu hidden" role="menu" aria-label="Tab actions">
+      <button type="button" class="context-menu-item" data-tab-action="split" role="menuitem">Open in Split View</button>
       <button type="button" class="context-menu-item" data-tab-action="pin" role="menuitem">Pin Tab</button>
       <button type="button" class="context-menu-item" data-tab-action="mute" role="menuitem">Mute Tab</button>
       <div class="context-menu-divider" role="separator"></div>
       <button type="button" class="context-menu-item context-menu-danger" data-tab-action="close" role="menuitem">Close Tab</button>
     </div>
 
-    <!-- Error Toast -->
+    <!-- Command Palette Modal (Ctrl+K) -->
+    <div
+      id="command-palette-backdrop"
+      class="cmd-palette-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command Palette"
+    >
+      <div id="command-palette" class="cmd-palette">
+        <div class="cmd-palette-search-row">
+          <svg class="cmd-palette-search-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+            <path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <input
+            id="cmd-palette-input"
+            class="cmd-palette-input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="Type a command, switch tab, launch profile, or search bookmarks..."
+            aria-label="Command Palette search"
+            aria-autocomplete="list"
+            aria-controls="cmd-palette-list"
+          />
+          <kbd class="cmd-palette-kbd">Esc</kbd>
+        </div>
+        <div id="cmd-palette-list" class="cmd-palette-list" role="listbox" aria-label="Command Palette results"></div>
+        <div class="cmd-palette-footer">
+          <span><kbd>&uarr;&darr;</kbd> Navigate</span>
+          <span><kbd>&crarr;</kbd> Run</span>
+          <span><kbd>Esc</kbd> Close</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Notification -->
     <div id="error-toast" class="error-toast hidden" role="status" aria-live="polite"></div>
   </div>
 
