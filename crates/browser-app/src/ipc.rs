@@ -266,11 +266,15 @@ pub enum ContentIpcMessage {
     ExtensionStorageGet {
         request_id: String,
         extension_id: String,
+        #[serde(default)]
+        auth_token: String,
         keys: Option<Vec<String>>,
     },
     ExtensionStorageSet {
         request_id: String,
         extension_id: String,
+        #[serde(default)]
+        auth_token: String,
         items: serde_json::Value,
     },
     MediaDetected {
@@ -280,6 +284,8 @@ pub enum ContentIpcMessage {
         items: Vec<MediaItem>,
     },
     TranslateSelectionRequest {
+        #[serde(default)]
+        request_id: String,
         text: String,
         rect_x: f64,
         rect_y: f64,
@@ -415,6 +421,9 @@ pub enum IpcEvent {
         url: String,
         result: Option<YtDlpProbeResult>,
         error: Option<String>,
+    },
+    PrefillTorrentSource {
+        source: String,
     },
 }
 

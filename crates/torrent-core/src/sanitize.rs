@@ -1,6 +1,7 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
-use url::Url;
+use url::{Host, Url};
 
 use crate::TorrentError;
 
@@ -33,7 +34,7 @@ pub fn sanitize_path_component(comp: &str) -> Option<String> {
 
     // Win32 strips trailing spaces and dots, which could alias reserved names or `.`/`..`.
     let trimmed = comp.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed != comp || trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return None;
     }
 
@@ -42,7 +43,7 @@ pub fn sanitize_path_component(comp: &str) -> Option<String> {
     }
 
     let first_stem = trimmed.split('.').next().unwrap_or("");
-    let upper_stem = first_stem.to_ascii_uppercase();
+    let upper_stem = first_stem.trim_end().to_ascii_uppercase();
     if WINDOWS_RESERVED_NAMES.contains(&upper_stem.as_str()) {
         return None;
     }
@@ -123,9 +124,25 @@ pub fn sanitize_relative_path(base_dir: &Path, raw_rel: &str) -> Result<PathBuf,
         )));
     }
 
-    // If base_dir already exists on disk, ensure its canonicalized path cannot be escaped
-    // via an existing intermediate symlink/junction inside base_dir.
+    // If base_dir already exists on disk, ensure neither the target leaf nor any existing
+    // parent is a symlink/junction escaping base_dir.
     if let Ok(canon_base) = std::fs::canonicalize(base_dir) {
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                return Err(TorrentError::PathTraversal(format!(
+                    "Target torrent file cannot be a symlink: {}",
+                    dest.display()
+                )));
+            }
+            if let Ok(canon_dest) = std::fs::canonicalize(&dest)
+                && !canon_dest.starts_with(&canon_base)
+            {
+                return Err(TorrentError::PathTraversal(format!(
+                    "Canonicalized target escapes base directory: {}",
+                    canon_dest.display()
+                )));
+            }
+        }
         let mut probe = dest.as_path();
         while let Some(parent) = probe.parent() {
             if parent.exists() {
@@ -144,6 +161,53 @@ pub fn sanitize_relative_path(base_dir: &Path, raw_rel: &str) -> Result<PathBuf,
     }
 
     Ok(dest)
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+fn is_disallowed_tracker_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return true;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "udp" | "ws" | "wss") {
+        return true;
+    }
+    match parsed.host() {
+        Some(Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower == "local"
+                || lower.ends_with(".local")
+                || lower.parse::<IpAddr>().is_ok_and(|ip| match ip {
+                    IpAddr::V4(v4) => is_non_public_ipv4(v4),
+                    IpAddr::V6(v6) => is_non_public_ipv6(v6),
+                })
+        }
+        Some(Host::Ipv4(v4)) => is_non_public_ipv4(v4),
+        Some(Host::Ipv6(v6)) => is_non_public_ipv6(v6),
+        None => true,
+    }
 }
 
 /// Validates that `raw` is a syntactically valid `magnet:?` URI containing an
@@ -186,6 +250,18 @@ pub fn validate_magnet_uri(raw: &str) -> Result<String, TorrentError> {
     let mut saw_xt = false;
 
     for (key, value) in parsed.query_pairs() {
+        if key == "tr" && is_disallowed_tracker_url(value.as_ref()) {
+            return Err(TorrentError::InvalidMagnet(format!(
+                "Disallowed tracker URL in magnet URI: {}",
+                value.as_ref()
+            )));
+        }
+        if key == "dn" && !value.is_empty() && sanitize_path_component(value.as_ref()).is_none() {
+            return Err(TorrentError::InvalidMagnet(format!(
+                "Unsafe display name (dn) in magnet URI: {}",
+                value.as_ref()
+            )));
+        }
         if key == "xt" {
             saw_xt = true;
             let val = value.as_ref();
@@ -252,6 +328,8 @@ mod tests {
         assert!(sanitize_relative_path(&base, "folder/NUL").is_err());
         assert!(sanitize_relative_path(&base, "COM1").is_err());
         assert!(sanitize_relative_path(&base, "LPT9.iso").is_err());
+        assert!(sanitize_relative_path(&base, "CON .txt").is_err());
+        assert!(sanitize_relative_path(&base, "sub/file ").is_err());
         assert!(sanitize_relative_path(&base, "evil\0.txt").is_err());
         assert!(sanitize_relative_path(&base, "evil\x07.txt").is_err());
         assert!(sanitize_relative_path(&base, "bad<name>.txt").is_err());
@@ -309,5 +387,8 @@ mod tests {
         assert!(validate_magnet_uri("magnet:?xt=urn:sha1:abc").is_err());
         assert!(validate_magnet_uri("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862\n").is_err());
         assert!(validate_magnet_uri("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862\0").is_err());
+        assert!(validate_magnet_uri("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&tr=http://127.0.0.1:8080/announce").is_err());
+        assert!(validate_magnet_uri("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&tr=http://169.254.169.254/latest").is_err());
+        assert!(validate_magnet_uri("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&tr=https://tracker.opentrackr.org:1337/announce").is_ok());
     }
 }

@@ -17,19 +17,14 @@ use tao::{
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
 use webview2_com::{
-    Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE,
-        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-        ICoreWebView2_8,
-    },
-    PermissionRequestedEventHandler,
+    HistoryChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::ICoreWebView2_8,
+    SourceChangedEventHandler, take_pwstr,
 };
 #[cfg(target_os = "windows")]
-use windows_core::Interface;
+use windows::core::PWSTR;
+#[cfg(target_os = "windows")]
+use windows_core::{BOOL, Interface};
 #[cfg(target_os = "windows")]
 use wry::WebViewExtWindows;
 
@@ -530,32 +525,78 @@ fn attach_fullscreen_handler(
     Ok(())
 }
 
-/// Attaches a WebView2 `PermissionRequested` handler allowing standard web-app capabilities
-/// (clipboard read, notifications, mic/camera, file access, multi-download).
+/// Attaches WebView2 `SourceChanged` and `HistoryChanged` handlers so the Top Chrome
+/// omnibox and Back/Forward buttons update immediately for both full navigations and
+/// SPA client-side (`history.pushState` / hash) transitions.
 #[cfg(target_os = "windows")]
-fn attach_permission_handler(webview: &WebView) -> wry::Result<()> {
+fn attach_navigation_state_handlers(
+    webview: &WebView,
+    window_id: WindowId,
+    tab_id: u64,
+    proxy: EventLoopProxy<UserEvent>,
+) -> wry::Result<()> {
     let core_webview = webview.webview();
-    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else {
+
+    let source_proxy = proxy.clone();
+    let source_handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
+        let Some(sender) = sender else {
             return Ok(());
         };
-        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-        unsafe { args.PermissionKind(&mut kind)? };
-        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-            || kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
-            || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
-            || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
-            || kind == COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
-            || kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
-        {
-            unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)? };
+        let mut uri_pwstr = PWSTR::null();
+        let url = if unsafe { sender.Source(&mut uri_pwstr) }.is_ok() {
+            take_pwstr(uri_pwstr)
+        } else {
+            String::new()
+        };
+
+        let mut is_new_doc = BOOL::default();
+        if let Some(args) = args {
+            let _ = unsafe { args.IsNewDocument(&mut is_new_doc) };
         }
+
+        let mut can_back = BOOL::default();
+        let mut can_fwd = BOOL::default();
+        let _ = unsafe { sender.CanGoBack(&mut can_back) };
+        let _ = unsafe { sender.CanGoForward(&mut can_fwd) };
+
+        let _ = source_proxy.send_event(UserEvent::SourceChanged {
+            window_id,
+            tab_id,
+            url,
+            is_new_document: is_new_doc.as_bool(),
+            can_go_back: can_back.as_bool(),
+            can_go_forward: can_fwd.as_bool(),
+        });
         Ok(())
     }));
 
-    let mut token = 0i64;
-    unsafe { core_webview.add_PermissionRequested(&handler, &mut token) }
+    let mut source_token = 0i64;
+    unsafe { core_webview.add_SourceChanged(&source_handler, &mut source_token) }
         .map_err(|e| wry::Error::from(windows::core::Error::from(e)))?;
+
+    let history_proxy = proxy;
+    let history_handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+        let Some(sender) = sender else {
+            return Ok(());
+        };
+        let mut can_back = BOOL::default();
+        let mut can_fwd = BOOL::default();
+        let _ = unsafe { sender.CanGoBack(&mut can_back) };
+        let _ = unsafe { sender.CanGoForward(&mut can_fwd) };
+
+        let _ = history_proxy.send_event(UserEvent::HistoryChanged {
+            window_id,
+            tab_id,
+            can_go_back: can_back.as_bool(),
+            can_go_forward: can_fwd.as_bool(),
+        });
+        Ok(())
+    }));
+
+    let mut history_token = 0i64;
+    unsafe { core_webview.add_HistoryChanged(&history_handler, &mut history_token) }
+        .map_err(|e| wry::Error::from(windows::core::Error::from(e)))?;
+
     Ok(())
 }
 
@@ -573,6 +614,7 @@ pub enum UserEvent {
     ContentIpc {
         window_id: WindowId,
         tab_id: u64,
+        source_url: String,
         msg: ContentIpcMessage,
     },
     PageLoadStarted {
@@ -594,6 +636,20 @@ pub enum UserEvent {
         window_id: WindowId,
         tab_id: u64,
         url: String,
+    },
+    SourceChanged {
+        window_id: WindowId,
+        tab_id: u64,
+        url: String,
+        is_new_document: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    HistoryChanged {
+        window_id: WindowId,
+        tab_id: u64,
+        can_go_back: bool,
+        can_go_forward: bool,
     },
     OpenUrlInNewTab {
         window_id: WindowId,
@@ -820,6 +876,7 @@ pub struct Tab {
     pub webview: WebView,
     shared_url: Arc<RwLock<String>>,
     hls_enrichment_requested: HashSet<String>,
+    extension_tokens: HashMap<String, String>,
     history_stack: Vec<String>,
     history_index: usize,
     pending_history_move: Option<HistoryDirection>,
@@ -921,6 +978,48 @@ pub fn compute_layout_rects(
         find_bar_open,
         false,
     )
+}
+
+/// Returns `true` when a `SourceChanged` transition points to a new document URL.
+pub fn should_reset_state_on_source_change(
+    old_url: &str,
+    new_url: &str,
+    is_new_document: bool,
+) -> bool {
+    is_new_document && old_url != new_url
+}
+
+fn apply_source_url_change(tab: &mut Tab, url: &str, is_new_document: bool) -> bool {
+    let changed = tab.url != url;
+    if should_reset_state_on_source_change(&tab.url, url, is_new_document) {
+        tab.is_translated.store(false, Ordering::Relaxed);
+        tab.detected_media.clear();
+        tab.hls_enrichment_requested.clear();
+        tab.extension_tokens.clear();
+    }
+    if changed {
+        tab.set_url(url);
+    }
+    changed
+}
+
+fn sync_webview_history_flags(tab: &mut Tab) {
+    #[cfg(target_os = "windows")]
+    {
+        let core = tab.webview.webview();
+        let mut can_back = BOOL::default();
+        let mut can_fwd = BOOL::default();
+        if unsafe { core.CanGoBack(&mut can_back) }.is_ok() {
+            tab.can_go_back = can_back.as_bool();
+        }
+        if unsafe { core.CanGoForward(&mut can_fwd) }.is_ok() {
+            tab.can_go_forward = can_fwd.as_bool();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tab.sync_history_flags();
+    }
 }
 
 /// Manages the lifecycle, visibility, and bounds of all Content WebView tabs.
@@ -1089,16 +1188,17 @@ impl TabManager {
             .with_url(&target_url)
             .with_bounds(bounds)
             .with_visible(true)
-            .with_clipboard(true)
             .with_autoplay(true)
             .with_initialization_script(CONTENT_FIND_IN_PAGE_INIT_JS)
             .with_initialization_script(CONTENT_MEDIA_HOOK_INIT_JS)
             .with_initialization_script(CONTENT_TRANSLATE_INIT_JS)
             .with_ipc_handler(move |request| {
+                let source_url = request.uri().to_string();
                 if let Ok(msg) = serde_json::from_str::<ContentIpcMessage>(request.body()) {
                     let _ = proxy_ipc.send_event(UserEvent::ContentIpc {
                         window_id,
                         tab_id,
+                        source_url,
                         msg,
                     });
                 }
@@ -1153,12 +1253,12 @@ impl TabManager {
                     });
                     return NewWindowResponse::Deny;
                 }
-                if !is_allowed_navigation_url(&popup_url) {
+                let is_http = url::Url::parse(popup_url.trim())
+                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+                if !is_http {
                     return NewWindowResponse::Deny;
                 }
-                if features.size.is_some()
-                    || popup_url.trim().eq_ignore_ascii_case("about:blank")
-                {
+                if features.size.is_some() {
                     return NewWindowResponse::Allow;
                 }
                 let _ = proxy_new_win.send_event(UserEvent::OpenUrlInNewTab {
@@ -1214,8 +1314,12 @@ impl TabManager {
         }
 
         #[cfg(target_os = "windows")]
-        if let Err(err) = attach_permission_handler(&webview) {
-            eprintln!("Warning: failed to attach permission handler for tab {tab_id}: {err}");
+        if let Err(err) =
+            attach_navigation_state_handlers(&webview, window_id, tab_id, self.proxy.clone())
+        {
+            eprintln!(
+                "Warning: failed to attach navigation state handlers for tab {tab_id}: {err}"
+            );
         }
 
         let is_translated = Arc::new(AtomicBool::new(false));
@@ -1248,6 +1352,7 @@ impl TabManager {
             webview,
             shared_url,
             hls_enrichment_requested: HashSet::new(),
+            extension_tokens: HashMap::new(),
             history_stack: vec![target_url],
             history_index: 0,
             pending_history_move: None,
@@ -1513,10 +1618,19 @@ impl TabManager {
         if let Some(tab) = self.tabs.get_mut(&self.active_tab_id)
             && tab.can_go_back
         {
-            tab.history_index -= 1;
-            tab.sync_history_flags();
+            if tab.history_index > 0 {
+                tab.history_index -= 1;
+            }
             tab.pending_history_move = Some(HistoryDirection::Back);
-            tab.webview.evaluate_script("window.history.back();")?;
+            #[cfg(target_os = "windows")]
+            {
+                let _ = unsafe { tab.webview.webview().GoBack() };
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                tab.webview.evaluate_script("window.history.back();")?;
+            }
+            sync_webview_history_flags(tab);
         }
         Ok(())
     }
@@ -1526,10 +1640,19 @@ impl TabManager {
         if let Some(tab) = self.tabs.get_mut(&self.active_tab_id)
             && tab.can_go_forward
         {
-            tab.history_index += 1;
-            tab.sync_history_flags();
+            if tab.history_index + 1 < tab.history_stack.len() {
+                tab.history_index += 1;
+            }
             tab.pending_history_move = Some(HistoryDirection::Forward);
-            tab.webview.evaluate_script("window.history.forward();")?;
+            #[cfg(target_os = "windows")]
+            {
+                let _ = unsafe { tab.webview.webview().GoForward() };
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                tab.webview.evaluate_script("window.history.forward();")?;
+            }
+            sync_webview_history_flags(tab);
         }
         Ok(())
     }
@@ -1572,6 +1695,7 @@ impl TabManager {
             tab.is_translated.store(false, Ordering::Relaxed);
             tab.detected_media.clear();
             tab.hls_enrichment_requested.clear();
+            tab.extension_tokens.clear();
             if !url.is_empty() {
                 tab.set_url(&url);
             }
@@ -1582,6 +1706,7 @@ impl TabManager {
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.is_loading = false;
             tab.record_committed_url(&url);
+            sync_webview_history_flags(tab);
         }
     }
 
@@ -1601,6 +1726,36 @@ impl TabManager {
             && !url.is_empty()
         {
             tab.set_url(&url);
+        }
+    }
+
+    /// Updates tab URL and Back/Forward state on WebView2 `SourceChanged` (including SPA `pushState`).
+    /// Returns `true` if `tab.url` changed.
+    pub fn on_source_changed(
+        &mut self,
+        tab_id: u64,
+        url: String,
+        is_new_document: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    ) -> bool {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return false;
+        };
+        tab.can_go_back = can_go_back;
+        tab.can_go_forward = can_go_forward;
+        if url.is_empty() || !is_allowed_navigation_url(&url) {
+            return false;
+        }
+        let changed = apply_source_url_change(tab, &url, is_new_document);
+        changed
+    }
+
+    /// Updates Back/Forward state on WebView2 `HistoryChanged`.
+    pub fn on_history_changed(&mut self, tab_id: u64, can_go_back: bool, can_go_forward: bool) {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.can_go_back = can_go_back;
+            tab.can_go_forward = can_go_forward;
         }
     }
 
@@ -1628,27 +1783,45 @@ impl TabManager {
         }
     }
 
-    /// Injects matching enabled extensions' CSS and JS (with storage bridge) into `tab_id`.
+    /// Injects matching enabled extensions' CSS and JS (with capability-bound storage bridge) into `tab_id`.
     pub fn inject_extensions(
-        &self,
+        &mut self,
         tab_id: u64,
         url: &str,
         ext_manager: &extensions::ExtensionManager,
     ) {
-        let Some(tab) = self.tabs.get(&tab_id) else {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return;
         };
+        tab.extension_tokens.clear();
         let payloads = ext_manager.matching_payloads_for_url(url);
         for payload in payloads {
             for css in &payload.css {
                 let script = extensions::build_css_injection_script(&payload.extension_id, css);
                 let _ = tab.webview.evaluate_script(&script);
             }
-            for js in &payload.js {
-                let script = extensions::build_storage_bridge_script(&payload.extension_id, js);
-                let _ = tab.webview.evaluate_script(&script);
+            if !payload.js.is_empty() {
+                let token = crate::ai_manager::generate_request_nonce();
+                tab.extension_tokens
+                    .insert(token.clone(), payload.extension_id.clone());
+                for js in &payload.js {
+                    let script =
+                        extensions::build_storage_bridge_script(&payload.extension_id, &token, js);
+                    let _ = tab.webview.evaluate_script(&script);
+                }
             }
         }
+    }
+
+    /// Verifies that `token` was minted by Rust for `(tab_id, extension_id)`.
+    pub fn verify_extension_token(&self, tab_id: u64, extension_id: &str, token: &str) -> bool {
+        if token.trim().is_empty() {
+            return false;
+        }
+        self.tabs
+            .get(&tab_id)
+            .and_then(|t| t.extension_tokens.get(token))
+            .is_some_and(|bound_ext| bound_ext == extension_id)
     }
 
     /// Resolves a pending `browser.storage.local` / `GM_*` Promise in `tab_id`.
@@ -1685,7 +1858,9 @@ impl TabManager {
         &mut self,
         tab_id: u64,
         item: MediaItem,
+        allow_hls_enrichment: bool,
     ) -> (bool, Option<(String, String)>) {
+        const MAX_HLS_ENRICHMENTS_PER_TAB: usize = 10;
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return (false, None);
         };
@@ -1694,7 +1869,11 @@ impl TabManager {
             return (false, None);
         };
         let mut hls_to_enrich = None;
-        if normalized.kind == MediaKind::Hls && normalized.variants.is_empty() {
+        if allow_hls_enrichment
+            && normalized.kind == MediaKind::Hls
+            && normalized.variants.is_empty()
+            && tab.hls_enrichment_requested.len() < MAX_HLS_ENRICHMENTS_PER_TAB
+        {
             let key = normalize_media_url(&normalized.url);
             if tab.hls_enrichment_requested.insert(key) {
                 hls_to_enrich = Some((normalized.url.clone(), normalized.referer.clone()));
@@ -1788,12 +1967,12 @@ impl TabManager {
     }
 
     /// Reads the current selection + bounding rect inside `tab_id` for floating popup translation.
-    pub fn trigger_selection_translate(&self, tab_id: u64) -> wry::Result<()> {
+    pub fn trigger_selection_translate(&self, tab_id: u64, request_id: &str) -> wry::Result<()> {
         let Some(tab) = self.tabs.get(&tab_id) else {
             return Ok(());
         };
         tab.webview
-            .evaluate_script(&build_selection_translate_trigger_script())
+            .evaluate_script(&build_selection_translate_trigger_script(request_id))
     }
 
     /// Renders the Shadow-DOM translation popup inside `tab_id`.
@@ -2167,5 +2346,24 @@ mod tests {
         assert!(disable_js.contains("removeEventListener(evt, handler, true)"));
         assert!(disable_js.contains("delete window.__browserRustUnlockCopyHandler"));
         assert!(!disable_js.contains("stopImmediatePropagation"));
+    }
+
+    #[test]
+    fn source_change_decision_resets_document_state_only_for_new_document() {
+        assert!(!should_reset_state_on_source_change(
+            "https://example.com/a",
+            "https://example.com/b",
+            false
+        ));
+        assert!(should_reset_state_on_source_change(
+            "https://example.com/a",
+            "https://example.com/b",
+            true
+        ));
+        assert!(!should_reset_state_on_source_change(
+            "https://example.com/a",
+            "https://example.com/a",
+            true
+        ));
     }
 }

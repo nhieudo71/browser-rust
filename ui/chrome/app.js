@@ -464,11 +464,22 @@
       el.btnReload.setAttribute("aria-label", "Reload");
     }
 
-    if (document.activeElement !== el.omniboxInput) {
+    const isEditingOmnibox =
+      document.hasFocus() && document.activeElement === el.omniboxInput;
+    if (!isEditingOmnibox) {
       el.omniboxInput.value =
         state.current_url && state.current_url !== "about:blank"
           ? state.current_url
           : "";
+    }
+    if (
+      el.ytdlpUrlInput &&
+      /^https?:\/\//i.test(state.current_url || "") &&
+      (!el.ytdlpUrlInput.value.trim() ||
+        el.ytdlpUrlInput.dataset.autoUrl === el.ytdlpUrlInput.value)
+    ) {
+      el.ytdlpUrlInput.value = state.current_url;
+      el.ytdlpUrlInput.dataset.autoUrl = state.current_url;
     }
 
     const activeTab = state.tabs.find((t) => t.id === state.active_tab_id);
@@ -2202,6 +2213,13 @@
           openDrawer(payload.panel, true);
         }
         break;
+      case "PrefillTorrentSource":
+        if (payload && payload.source && el.torrentSourceInput) {
+          el.torrentSourceInput.value = payload.source;
+          showToast("Đã nhận link Torrent/Magnet — bấm Start Torrent để xác nhận tải.");
+          el.torrentSourceInput.focus();
+        }
+        break;
       case "AiPanelOpened":
         if (payload && payload.prefill) {
           openDrawer("ai", true);
@@ -3105,6 +3123,12 @@
       el.omniboxInput.select();
     });
 
+    window.addEventListener("blur", () => {
+      if (document.activeElement === el.omniboxInput) {
+        el.omniboxInput.blur();
+      }
+    });
+
     el.btnBookmark.addEventListener("click", () => {
       sendCommand("ToggleBookmark");
     });
@@ -3507,7 +3531,9 @@
 
     if (el.settingAiBaseUrl) {
       el.settingAiBaseUrl.addEventListener("input", () => {
-        scheduleAiModelDiscovery();
+        clearTimeout(aiDiscoverTimer);
+        state.aiConfig.urlError = "";
+        renderAiSettings();
       });
     }
 

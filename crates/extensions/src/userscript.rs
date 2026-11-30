@@ -8,6 +8,7 @@ pub struct ParsedUserscript {
     pub version: String,
     pub description: String,
     pub matches: Vec<String>,
+    pub exclude_matches: Vec<String>,
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
     pub run_at: RunAt,
@@ -22,6 +23,7 @@ pub fn parse_userscript(source: &str, fallback_name: &str) -> Result<ParsedUsers
     let mut version: Option<String> = None;
     let mut description = String::new();
     let mut matches = Vec::new();
+    let mut exclude_matches = Vec::new();
     let mut includes = Vec::new();
     let mut excludes = Vec::new();
     let mut run_at = RunAt::DocumentIdle;
@@ -58,6 +60,7 @@ pub fn parse_userscript(source: &str, fallback_name: &str) -> Result<ParsedUsers
             "@version" => version = Some(value.to_string()),
             "@description" => description = value.to_string(),
             "@match" => matches.push(value.to_string()),
+            "@exclude-match" => exclude_matches.push(value.to_string()),
             "@include" => includes.push(value.to_string()),
             "@exclude" => excludes.push(value.to_string()),
             "@run-at" => run_at = RunAt::from_manifest_str(value),
@@ -76,6 +79,7 @@ pub fn parse_userscript(source: &str, fallback_name: &str) -> Result<ParsedUsers
         version: version.unwrap_or_else(|| "1.0.0".to_string()),
         description,
         matches,
+        exclude_matches,
         includes,
         excludes,
         run_at,

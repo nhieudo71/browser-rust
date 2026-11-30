@@ -102,7 +102,8 @@ pub fn matches_pattern(pattern: &str, target_url: &str) -> bool {
     glob_match(&expected_path, &full_path)
 }
 
-/// Evaluates a Userscript `@include` / `@exclude` glob pattern against `target_url`.
+/// Evaluates a Userscript `@include` / `@exclude` glob pattern against normalized `target_url`
+/// (HTTP/HTTPS only; `file:` is excluded).
 pub fn matches_include_glob(pattern: &str, target_url: &str) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
@@ -111,13 +112,36 @@ pub fn matches_include_glob(pattern: &str, target_url: &str) -> bool {
     let Ok(parsed) = Url::parse(target_url) else {
         return false;
     };
-    if !matches!(parsed.scheme(), "http" | "https" | "file") {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
     if pattern == "*" || pattern == "<all_urls>" {
         return true;
     }
-    glob_match(pattern, target_url)
+    glob_match(pattern, parsed.as_str())
+}
+
+/// Evaluates separate strict `@match`/`@exclude-match` rules and Userscript `@include`/`@exclude`
+/// globs without ever applying glob fallback to `@match` patterns.
+pub fn matches_script_rules(
+    matches: &[String],
+    exclude_matches: &[String],
+    include_globs: &[String],
+    exclude_globs: &[String],
+    target_url: &str,
+) -> bool {
+    let excluded = exclude_matches.iter().any(|ex| matches_pattern(ex, target_url))
+        || exclude_globs
+            .iter()
+            .any(|ex| matches_include_glob(ex, target_url));
+    if excluded {
+        return false;
+    }
+
+    matches.iter().any(|pat| matches_pattern(pat, target_url))
+        || include_globs
+            .iter()
+            .any(|pat| matches_include_glob(pat, target_url))
 }
 
 /// Returns `true` if `target_url` matches at least one include/match pattern and
@@ -128,16 +152,11 @@ pub fn matches_rules(
     target_url: &str,
     allow_include_globs: bool,
 ) -> bool {
-    let excluded = excludes.iter().any(|ex| {
-        matches_pattern(ex, target_url) || (allow_include_globs && matches_include_glob(ex, target_url))
-    });
-    if excluded {
-        return false;
+    if allow_include_globs {
+        matches_script_rules(matches, excludes, matches, excludes, target_url)
+    } else {
+        matches_script_rules(matches, excludes, &[], &[], target_url)
     }
-
-    matches.iter().any(|pat| {
-        matches_pattern(pat, target_url) || (allow_include_globs && matches_include_glob(pat, target_url))
-    })
 }
 
 #[cfg(test)]
@@ -204,6 +223,30 @@ mod tests {
             &[],
             "https://news.ycombinator.com/item?id=1",
             true
+        ));
+
+        // Strict @match must NOT match attacker domain containing `.bank.com` in path or query,
+        // and must NOT match `file:` URLs.
+        assert!(!matches_script_rules(
+            &["https://*.bank.com/*".to_string()],
+            &[],
+            &[],
+            &[],
+            "https://evil.com/.bank.com/?x=://bank.com/"
+        ));
+        assert!(!matches_script_rules(
+            &[],
+            &[],
+            &["*".to_string()],
+            &[],
+            "file:///C:/Users/secret.html"
+        ));
+        assert!(!matches_script_rules(
+            &["https://example.com/*".to_string()],
+            &["https://example.com/private/*".to_string()],
+            &[],
+            &[],
+            "https://example.com/private/settings"
         ));
     }
 }

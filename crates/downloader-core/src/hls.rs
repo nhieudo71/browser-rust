@@ -1,11 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::security::validate_http_url;
+use crate::security::{resolve_system_curl, validate_http_url};
 use crate::DownloadError;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_PLAYLIST_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A single selectable quality variant from an HLS Master Playlist.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,8 +198,12 @@ pub fn fetch_m3u8_text(
 ) -> Result<String, DownloadError> {
     let validated = validate_http_url(url)?;
 
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(resolve_system_curl());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args([
+        "-q",
+        "-g",
         "-fsSL",
         "--proto",
         "=https,http",
@@ -210,18 +223,40 @@ pub fn fetch_m3u8_text(
     }
 
     cmd.arg("--").arg(validated.as_str());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let mut stdout_buf = Vec::new();
+    if let Some(out) = stdout_pipe {
+        out.take(MAX_PLAYLIST_BYTES + 1).read_to_end(&mut stdout_buf)?;
+    }
+    if (stdout_buf.len() as u64) > MAX_PLAYLIST_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DownloadError::InvalidPlaylist(
+            "Playlist exceeds 2 MiB maximum limit".to_string(),
+        ));
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(err) = stderr_pipe {
+        let _ = err.take(64 * 1024).read_to_end(&mut stderr_buf);
+    }
+
+    let status = child.wait()?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         return Err(DownloadError::ProcessFailed {
             program: "curl.exe",
-            code: output.status.code(),
+            code: status.code(),
             stderr,
         });
     }
 
-    String::from_utf8(output.stdout).map_err(|e| {
+    String::from_utf8(stdout_buf).map_err(|e| {
         DownloadError::InvalidPlaylist(format!("Playlist is not valid UTF-8: {e}"))
     })
 }

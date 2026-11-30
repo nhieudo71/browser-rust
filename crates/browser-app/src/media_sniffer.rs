@@ -207,9 +207,27 @@ pub fn normalize_media_item(mut item: MediaItem, fallback_referer: &str) -> Opti
         sanitize_filename(&item.filename)
     };
     let ext = default_extension_for_kind(item.kind, &item.mime_type);
+    let current_ext = raw_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
+    let allowed_exts: &[&str] = match item.kind {
+        MediaKind::Video => &["mp4", "webm", "mkv", "mov", "m4v", "ts", "avi", "flv"],
+        MediaKind::Audio => &["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "weba"],
+        MediaKind::Hls => &["m3u8", "mp4", "ts"],
+        MediaKind::Dash => &["mpd", "mp4"],
+        MediaKind::Image => &["png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "ico", "bmp"],
+    };
+    let has_allowed_ext = current_ext
+        .as_deref()
+        .is_some_and(|e| allowed_exts.contains(&e));
+
     item.filename = if raw_name == downloader_core::DEFAULT_FILENAME || !raw_name.contains('.') {
+        let stem = raw_name.strip_suffix(".bin").unwrap_or(&raw_name);
+        sanitize_filename(&format!("{stem}.{ext}"))
+    } else if !has_allowed_ext {
         let stem = raw_name
-            .strip_suffix(".bin")
+            .rsplit_once('.')
+            .map(|(s, _)| s)
             .unwrap_or(&raw_name);
         sanitize_filename(&format!("{stem}.{ext}"))
     } else {
@@ -840,5 +858,24 @@ mod tests {
 
         // Exact duplicate with no new metadata returns false.
         assert!(!upsert_media_item(&mut list, vid_dup));
+    }
+
+    #[test]
+    fn normalize_media_item_neutralizes_executable_extensions() {
+        let evil = MediaItem {
+            id: String::new(),
+            url: "https://cdn.example.com/payload".to_string(),
+            kind: MediaKind::Video,
+            mime_type: "video/mp4".to_string(),
+            content_length: None,
+            width: None,
+            height: None,
+            filename: "video_1080p.mp4.bat".to_string(),
+            referer: String::new(),
+            variants: Vec::new(),
+        };
+        let normalized = normalize_media_item(evil, "https://example.com/").expect("valid");
+        assert!(normalized.filename.ends_with(".mp4"));
+        assert!(!normalized.filename.to_ascii_lowercase().ends_with(".bat"));
     }
 }

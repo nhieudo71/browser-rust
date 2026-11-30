@@ -21,7 +21,7 @@ use adblock_core::AdblockEngine;
 use ai_core::{AiChatRequest, AiProviderKind};
 use downloader_core::{
     DownloadControl, DownloadRequest, YtDlpQuality, filename_from_url, find_ffmpeg, find_yt_dlp,
-    probe_yt_dlp, sanitize_filename, validate_http_url,
+    is_private_or_loopback_host, probe_yt_dlp, sanitize_filename, validate_http_url,
 };
 use extensions::ExtensionManager;
 use torrent_core::{TorrentManager, TorrentSnapshot, TorrentStatus};
@@ -111,6 +111,8 @@ struct AppState {
     floating_video_button: bool,
     translate_target_lang: String,
     next_translate_seq: u64,
+    pending_translate_selection: HashMap<String, (WindowId, u64)>,
+    pending_translate_batch: HashMap<String, (WindowId, u64)>,
     ai_manager: ai_manager::AiManager,
     active_ai_provider: String,
     active_ai_model: String,
@@ -175,6 +177,8 @@ impl AppState {
             floating_video_button: settings.floating_video_button,
             translate_target_lang: settings.translate_target_lang,
             next_translate_seq: 1,
+            pending_translate_selection: HashMap::new(),
+            pending_translate_batch: HashMap::new(),
             ai_manager: ai_manager::AiManager::new().expect("failed to initialize AiManager"),
             active_ai_provider,
             active_ai_model,
@@ -343,7 +347,61 @@ impl AppState {
     fn next_translate_request_id(&mut self, tab_id: u64) -> String {
         let seq = self.next_translate_seq;
         self.next_translate_seq = self.next_translate_seq.wrapping_add(1);
-        format!("tr_{tab_id}_{seq}")
+        format!("tr_{tab_id}_{seq}_{}", ai_manager::generate_request_nonce())
+    }
+
+    fn issue_translate_selection_nonce(&mut self, window_id: WindowId, tab_id: u64) -> String {
+        if self.pending_translate_selection.len() >= 64 {
+            self.pending_translate_selection.clear();
+        }
+        let id = self.next_translate_request_id(tab_id);
+        self.pending_translate_selection
+            .insert(id.clone(), (window_id, tab_id));
+        id
+    }
+
+    fn take_translate_selection_nonce(
+        &mut self,
+        request_id: &str,
+        window_id: WindowId,
+        tab_id: u64,
+    ) -> bool {
+        let Some(&(exp_win, exp_tab)) = self.pending_translate_selection.get(request_id) else {
+            return false;
+        };
+        if exp_win == window_id && exp_tab == tab_id {
+            self.pending_translate_selection.remove(request_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn issue_translate_batch_nonce(&mut self, window_id: WindowId, tab_id: u64) -> String {
+        if self.pending_translate_batch.len() >= 64 {
+            self.pending_translate_batch.clear();
+        }
+        let id = self.next_translate_request_id(tab_id);
+        self.pending_translate_batch
+            .insert(id.clone(), (window_id, tab_id));
+        id
+    }
+
+    fn take_translate_batch_nonce(
+        &mut self,
+        request_id: &str,
+        window_id: WindowId,
+        tab_id: u64,
+    ) -> bool {
+        let Some(&(exp_win, exp_tab)) = self.pending_translate_batch.get(request_id) else {
+            return false;
+        };
+        if exp_win == window_id && exp_tab == tab_id {
+            self.pending_translate_batch.remove(request_id);
+            true
+        } else {
+            false
+        }
     }
 
     fn record_download_started(
@@ -523,11 +581,27 @@ impl AppState {
         let validated_url = ai_core::validate_base_url(base_url).map_err(|e| e.to_string())?;
         let normalized_key = api_key.map(str::trim).filter(|k| !k.is_empty());
 
+        let existing = self
+            .storage
+            .get_ai_provider_config_masked(provider_kind.as_str())
+            .ok();
+        let origin_changed = existing.as_ref().is_some_and(|cfg| {
+            !cfg.base_url.trim().is_empty() && !urls_share_origin(&cfg.base_url, &validated_url)
+        });
+        let effective_key_update = if normalized_key.is_some() {
+            normalized_key
+        } else if origin_changed {
+            // Never transfer a previously saved API key across origins silently.
+            Some("")
+        } else {
+            None
+        };
+
         self.storage
             .save_ai_provider_config(
                 provider_kind.as_str(),
                 &validated_url,
-                normalized_key,
+                effective_key_update,
                 model.trim(),
             )
             .map_err(|e| format!("Failed to save AI provider config: {e}"))?;
@@ -586,19 +660,87 @@ impl AppState {
 
         let effective_key = match api_key.map(str::trim).filter(|k| !k.is_empty()) {
             Some(candidate) => candidate.to_string(),
-            None => self
+            None => match self
                 .storage
                 .get_ai_provider_secret(provider_kind.as_str())
                 .map_err(|e| format!("Failed to decrypt saved API key: {e}"))?
-                .map(|s| s.api_key)
-                .unwrap_or_default(),
+            {
+                Some(secret)
+                    if !secret.base_url.trim().is_empty()
+                        && urls_share_origin(&secret.base_url, &validated_url)
+                        && !is_https_to_http_downgrade(&secret.base_url, &validated_url) =>
+                {
+                    secret.api_key
+                }
+                _ => String::new(),
+            },
         };
 
         Ok((provider_kind, validated_url, effective_key))
     }
 }
 
+fn urls_share_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a.trim()), url::Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().map(str::to_ascii_lowercase)
+            == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn is_https_to_http_downgrade(old_url: &str, new_url: &str) -> bool {
+    let (Ok(uold), Ok(unew)) = (url::Url::parse(old_url.trim()), url::Url::parse(new_url.trim()))
+    else {
+        return true;
+    };
+    uold.scheme().eq_ignore_ascii_case("https") && unew.scheme().eq_ignore_ascii_case("http")
+}
+
+fn is_dangerous_executable_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "pif"
+            | "msi"
+            | "msp"
+            | "hta"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "ps1"
+            | "psm1"
+            | "lnk"
+            | "reg"
+            | "msc"
+            | "cpl"
+            | "url"
+            | "jar"
+            | "dll"
+    )
+}
+
 fn open_download_file_with_shell(path: &Path) -> Result<(), String> {
+    let dl_dir = download_manager::default_downloads_dir();
+    let canon_dl = std::fs::canonicalize(&dl_dir)
+        .map_err(|e| format!("Failed to resolve Downloads directory: {e}"))?;
+    let canon_target =
+        std::fs::canonicalize(path).map_err(|e| format!("Download file not found: {e}"))?;
+    if !canon_target.starts_with(&canon_dl) {
+        return Err("Refused to open file outside Downloads directory".to_string());
+    }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -606,8 +748,21 @@ fn open_download_file_with_shell(path: &Path) -> Result<(), String> {
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         use windows::core::PCWSTR;
 
+        if is_dangerous_executable_extension(&canon_target) {
+            let explorer_path = std::env::var_os("SystemRoot")
+                .map(|r| std::path::PathBuf::from(r).join("explorer.exe"))
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\explorer.exe"));
+            let mut select_arg = std::ffi::OsString::from("/select,");
+            select_arg.push(&canon_target);
+            Command::new(explorer_path)
+                .arg(select_arg)
+                .spawn()
+                .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
+            return Ok(());
+        }
+
         let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = path
+        let file: Vec<u16> = canon_target
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
@@ -630,7 +785,7 @@ fn open_download_file_with_shell(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        let _ = canon_target;
         Err("Opening download files is only supported on Windows".to_string())
     }
 }
@@ -643,7 +798,7 @@ fn is_extension_authorized_for_tab(
     extension_manager
         .matching_payloads_for_url(tab_url)
         .iter()
-        .any(|p| p.extension_id == extension_id)
+        .any(|p| p.extension_id == extension_id && !p.js.is_empty())
 }
 
 fn handle_extension_storage_get(
@@ -714,6 +869,13 @@ fn handle_extension_storage_set(
     let Some(map) = items.as_object() else {
         return serde_json::Value::Bool(false);
     };
+    if map.len() > 64 {
+        return serde_json::Value::Bool(false);
+    }
+    let payload_bytes = serde_json::to_vec(items).map(|v| v.len()).unwrap_or(usize::MAX);
+    if payload_bytes > 256 * 1024 {
+        return serde_json::Value::Bool(false);
+    }
     if is_incognito {
         for (k, v) in map {
             incognito_storage.insert((extension_id.to_string(), k.clone()), v.clone());
@@ -928,7 +1090,13 @@ fn spawn_browser_window(
         })
         .with_url("http://app.localhost/index.html")
         .with_bounds(tab_manager.chrome_rect())
+        .with_drag_drop_handler(|_| true)
+        .with_navigation_handler(|nav_url| nav_url.starts_with("http://app.localhost/"))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
+            if !request.uri().to_string().starts_with("http://app.localhost/") {
+                return;
+            }
             if let Ok(cmd) = serde_json::from_str::<IpcCommand>(request.body()) {
                 let _ = ipc_proxy.send_event(UserEvent::IpcCommand { window_id, cmd });
             }
@@ -1267,6 +1435,12 @@ fn spawn_hls_enrichment(
     referer: String,
     proxy: EventLoopProxy<UserEvent>,
 ) {
+    let Ok(parsed) = validate_http_url(&url) else {
+        return;
+    };
+    if is_private_or_loopback_host(&parsed) {
+        return;
+    }
     std::thread::spawn(move || {
         let ref_opt = if referer.trim().is_empty() {
             None
@@ -1293,10 +1467,13 @@ fn handle_detected_media_items(
     win: &mut BrowserWindowState,
     app_state: &AppState,
     proxy: &EventLoopProxy<UserEvent>,
+    allow_hls_enrichment: bool,
 ) {
     let mut any_changed = false;
     for item in items.into_iter().take(120) {
-        let (changed, hls_to_enrich) = win.tab_manager.record_detected_media(tab_id, item);
+        let (changed, hls_to_enrich) =
+            win.tab_manager
+                .record_detected_media(tab_id, item, allow_hls_enrichment);
         if changed {
             any_changed = true;
         }
@@ -1706,6 +1883,10 @@ fn chrome_protocol_response(path: &str) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, mime)
+        .header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
         .body(Cow::Borrowed(body))
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"" as &[u8])))
 }
@@ -3185,7 +3366,7 @@ fn handle_ipc_command(
         }
         IpcCommand::TranslatePage => {
             let active_id = win.tab_manager.active_tab_id();
-            let request_id = app_state.next_translate_request_id(active_id);
+            let request_id = app_state.issue_translate_batch_nonce(window_id, active_id);
             if let Err(err) = win.tab_manager.trigger_page_translate(active_id, &request_id) {
                 emit_event(
                     &win.chrome_webview,
@@ -3590,6 +3771,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => match event {
                 WindowEvent::CloseRequested => {
                     if let Some(removed_win) = windows.remove(&window_id) {
+                        for (_, ctrl) in removed_win.incognito_mt_controls {
+                            ctrl.cancel();
+                        }
+                        for token in removed_win.incognito_download_tokens.into_keys() {
+                            let _ = download_manager::cancel_download(token);
+                        }
                         for (_, torrent_id) in removed_win.incognito_torrent_ids {
                             let _ = app_state.torrent_manager.cancel(torrent_id);
                         }
@@ -3639,6 +3826,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 UserEvent::ContentIpc {
                     window_id,
                     tab_id,
+                    source_url,
                     msg,
                 } => match msg {
                     ContentIpcMessage::FindResult {
@@ -3664,19 +3852,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ContentIpcMessage::ExtensionStorageGet {
                         request_id,
                         extension_id,
+                        auth_token,
                         keys,
                     } => {
                         if let Some(win) = windows.get(&window_id) {
-                            let tab_url = win.tab_manager.tab(tab_id).map(|t| t.url.as_str());
-                            let result = handle_extension_storage_get(
-                                win.is_incognito,
-                                &win.incognito_extension_storage,
-                                &app_state.storage,
-                                &app_state.extension_manager,
-                                tab_url,
-                                &extension_id,
-                                keys.as_deref(),
-                            );
+                            let result = if win
+                                .tab_manager
+                                .verify_extension_token(tab_id, &extension_id, &auth_token)
+                            {
+                                handle_extension_storage_get(
+                                    win.is_incognito,
+                                    &win.incognito_extension_storage,
+                                    &app_state.storage,
+                                    &app_state.extension_manager,
+                                    Some(source_url.as_str()),
+                                    &extension_id,
+                                    keys.as_deref(),
+                                )
+                            } else {
+                                serde_json::json!({})
+                            };
                             win.tab_manager.resolve_extension_storage_callback(
                                 tab_id,
                                 &request_id,
@@ -3687,22 +3882,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ContentIpcMessage::ExtensionStorageSet {
                         request_id,
                         extension_id,
+                        auth_token,
                         items,
                     } => {
                         if let Some(win) = windows.get_mut(&window_id) {
-                            let tab_url = win
+                            let result = if win
                                 .tab_manager
-                                .tab(tab_id)
-                                .map(|t| t.url.clone());
-                            let result = handle_extension_storage_set(
-                                win.is_incognito,
-                                &mut win.incognito_extension_storage,
-                                &app_state.storage,
-                                &app_state.extension_manager,
-                                tab_url.as_deref(),
-                                &extension_id,
-                                &items,
-                            );
+                                .verify_extension_token(tab_id, &extension_id, &auth_token)
+                            {
+                                handle_extension_storage_set(
+                                    win.is_incognito,
+                                    &mut win.incognito_extension_storage,
+                                    &app_state.storage,
+                                    &app_state.extension_manager,
+                                    Some(source_url.as_str()),
+                                    &extension_id,
+                                    &items,
+                                )
+                            } else {
+                                serde_json::Value::Bool(false)
+                            };
                             win.tab_manager.resolve_extension_storage_callback(
                                 tab_id,
                                 &request_id,
@@ -3719,44 +3918,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 win,
                                 &app_state,
                                 &proxy,
+                                false,
                             );
                         }
                     }
                     ContentIpcMessage::DomMediaScanResult { items } => {
                         if let Some(win) = windows.get_mut(&window_id) {
                             handle_detected_media_items(
-                                window_id, tab_id, items, win, &app_state, &proxy,
+                                window_id, tab_id, items, win, &app_state, &proxy, false,
                             );
                         }
                     }
                     ContentIpcMessage::TranslateSelectionRequest {
+                        request_id,
                         text,
                         rect_x,
                         rect_y,
                     } => {
-                        let trimmed = text.trim().to_string();
-                        if !trimmed.is_empty() {
-                            let target_lang = app_state.translate_target_lang.clone();
-                            let bg_proxy = proxy.clone();
-                            std::thread::spawn(move || {
-                                let (translated_text, error) =
-                                    match translator::translate_text(&trimmed, &target_lang) {
-                                        Ok(res) => (res, None),
-                                        Err(err) => (String::new(), Some(err)),
-                                    };
-                                let _ = bg_proxy.send_event(UserEvent::SelectionTranslationReady {
-                                    window_id,
-                                    tab_id,
-                                    translated_text,
-                                    rect_x,
-                                    rect_y,
-                                    error,
+                        if app_state.take_translate_selection_nonce(&request_id, window_id, tab_id) {
+                            let trimmed = text.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let target_lang = app_state.translate_target_lang.clone();
+                                let bg_proxy = proxy.clone();
+                                std::thread::spawn(move || {
+                                    let (translated_text, error) =
+                                        match translator::translate_text(&trimmed, &target_lang) {
+                                            Ok(res) => (res, None),
+                                            Err(err) => (String::new(), Some(err)),
+                                        };
+                                    let _ = bg_proxy.send_event(UserEvent::SelectionTranslationReady {
+                                        window_id,
+                                        tab_id,
+                                        translated_text,
+                                        rect_x,
+                                        rect_y,
+                                        error,
+                                    });
                                 });
-                            });
+                            }
                         }
                     }
                     ContentIpcMessage::TranslateBatchRequest { request_id, texts } => {
-                        if texts.is_empty() {
+                        if !app_state.take_translate_batch_nonce(&request_id, window_id, tab_id) {
+                            // Ignore unsolicited translation requests from untrusted page JS.
+                        } else if texts.is_empty() {
                             if let Some(win) = windows.get(&window_id) {
                                 emit_event(
                                     &win.chrome_webview,
@@ -3818,23 +4023,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     ContentIpcMessage::FloatingDownloadRequested {
-                        page_url,
+                        page_url: _,
                         video_url: _,
                     } => {
-                        if let Some(win) = windows.get(&window_id) {
+                        if app_state.floating_video_button
+                            && let Some(win) = windows.get(&window_id)
+                        {
                             emit_event(
                                 &win.chrome_webview,
                                 &IpcEvent::OpenPanel {
                                     panel: "media".to_string(),
                                 },
-                            );
-                        }
-                        if find_yt_dlp().is_some() && validate_http_url(&page_url).is_ok() {
-                            spawn_yt_dlp_probe_task(
-                                window_id,
-                                &proxy,
-                                page_url.clone(),
-                                Some(page_url),
                             );
                         }
                     }
@@ -3908,6 +4107,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     if let Some(win) = windows.get_mut(&window_id) {
                         win.tab_manager.on_navigation_requested(tab_id, url);
+                        emit_state_update(win, &app_state);
+                    }
+                }
+                UserEvent::SourceChanged {
+                    window_id,
+                    tab_id,
+                    url,
+                    is_new_document,
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        let url_changed = win.tab_manager.on_source_changed(
+                            tab_id,
+                            url.clone(),
+                            is_new_document,
+                            can_go_back,
+                            can_go_forward,
+                        );
+                        if url_changed && !is_new_document {
+                            let title = win
+                                .tab_manager
+                                .tab(tab_id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_else(|| url.clone());
+                            if let Err(err) =
+                                app_state.record_visit_for_window(win.is_incognito, &url, &title)
+                            {
+                                eprintln!(
+                                    "Warning: failed to record SPA history visit for {url}: {err}"
+                                );
+                            } else if !win.is_incognito
+                                && win.tab_manager.drawer_open()
+                                && let Ok(entries) = app_state.current_history_snapshot()
+                            {
+                                emit_event(&win.chrome_webview, &IpcEvent::HistoryData { entries });
+                            }
+                        }
+                        emit_state_update(win, &app_state);
+                    }
+                }
+                UserEvent::HistoryChanged {
+                    window_id,
+                    tab_id,
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        win.tab_manager
+                            .on_history_changed(tab_id, can_go_back, can_go_forward);
                         emit_state_update(win, &app_state);
                     }
                 }
@@ -4038,30 +4287,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         if let Some(torrent_path) = auto_torrent_path {
-                            match start_torrent_download(
-                                window_id,
-                                win,
-                                &mut app_state,
-                                &proxy,
-                                &torrent_path,
-                            ) {
-                                Ok(()) => {
-                                    emit_event(
-                                        &win.chrome_webview,
-                                        &IpcEvent::OpenPanel {
-                                            panel: "downloads".to_string(),
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    emit_event(
-                                        &win.chrome_webview,
-                                        &IpcEvent::ErrorToast {
-                                            message: format!("Failed to auto-start torrent: {err}"),
-                                        },
-                                    );
-                                }
-                            }
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::PrefillTorrentSource {
+                                    source: torrent_path,
+                                },
+                            );
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::OpenPanel {
+                                    panel: "downloads".to_string(),
+                                },
+                            );
                         }
                     }
                 }
@@ -4078,6 +4315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             win,
                             &app_state,
                             &proxy,
+                            true,
                         );
                     }
                 }
@@ -4259,8 +4497,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     broadcast_state_updates(&windows, &app_state);
                 }
                 UserEvent::ContextTranslateSelection { window_id, tab_id } => {
+                    let request_id = app_state.issue_translate_selection_nonce(window_id, tab_id);
                     if let Some(win) = windows.get(&window_id)
-                        && let Err(err) = win.tab_manager.trigger_selection_translate(tab_id)
+                        && let Err(err) =
+                            win.tab_manager.trigger_selection_translate(tab_id, &request_id)
                     {
                         emit_event(
                             &win.chrome_webview,
@@ -4271,7 +4511,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 UserEvent::ContextTranslatePage { window_id, tab_id } => {
-                    let request_id = app_state.next_translate_request_id(tab_id);
+                    let request_id = app_state.issue_translate_batch_nonce(window_id, tab_id);
                     if let Some(win) = windows.get(&window_id)
                         && let Err(err) =
                             win.tab_manager.trigger_page_translate(tab_id, &request_id)
@@ -4365,9 +4605,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 UserEvent::MagnetLinkRequested { window_id, uri } => {
-                    if let Some(win) = windows.get_mut(&window_id) {
-                        match start_torrent_download(window_id, win, &mut app_state, &proxy, &uri) {
-                            Ok(()) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        match torrent_core::validate_magnet_uri(&uri) {
+                            Ok(clean_uri) => {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::PrefillTorrentSource { source: clean_uri },
+                                );
                                 emit_event(
                                     &win.chrome_webview,
                                     &IpcEvent::OpenPanel {
@@ -5163,8 +5407,46 @@ mod tests {
             );
             assert!(event_json.contains("sk-ant-••••9876"));
 
-            // Saving updated model/URL with None or whitespace preserves existing DPAPI-encrypted key.
-            let (_, updated_providers) = state
+            // Saving updated model/path on the SAME origin with None/whitespace preserves existing DPAPI key.
+            let (_, same_origin_providers) = state
+                .save_ai_provider_config(
+                    "claude",
+                    "https://api.anthropic.com/v1/messages",
+                    Some("   "),
+                    "claude-opus-4-20250514",
+                    false,
+                )
+                .expect("update claude on same origin without re-entering key");
+            let updated_claude = same_origin_providers
+                .iter()
+                .find(|p| p.provider == "claude")
+                .expect("claude entry");
+            assert!(updated_claude.has_key);
+            assert_eq!(updated_claude.masked_key, "sk-ant-••••9876");
+            assert_eq!(
+                updated_claude.base_url,
+                "https://api.anthropic.com/v1/messages"
+            );
+            assert_eq!(updated_claude.selected_model, "claude-opus-4-20250514");
+            assert_eq!(state.active_ai_model, "claude-opus-4-20250514");
+
+            // Discovery prep falls back to DPAPI-decrypted key when origin matches.
+            let (kind, disc_url, disc_key) = state
+                .prepare_ai_model_discovery("claude", "https://api.anthropic.com/v1/", None)
+                .expect("discovery prep with stored DPAPI key");
+            assert_eq!(kind, AiProviderKind::Claude);
+            assert_eq!(disc_url, "https://api.anthropic.com/v1");
+            assert_eq!(disc_key, secret_key);
+
+            // Discovery prep MUST NOT leak stored DPAPI key to a different origin when api_key is None.
+            let (_, cross_url, cross_key) = state
+                .prepare_ai_model_discovery("claude", "https://attacker.example/v1", None)
+                .expect("cross-origin discovery prep succeeds with empty key");
+            assert_eq!(cross_url, "https://attacker.example/v1");
+            assert_eq!(cross_key, "");
+
+            // Saving a different base_url origin with None clears the old origin's DPAPI key.
+            let (_, cross_saved_providers) = state
                 .save_ai_provider_config(
                     "claude",
                     "https://custom-claude.example/v1",
@@ -5172,24 +5454,23 @@ mod tests {
                     "claude-opus-4-20250514",
                     false,
                 )
-                .expect("update claude without re-entering key");
-            let updated_claude = updated_providers
+                .expect("cross-origin update clears previous origin key");
+            let cleared_cross = cross_saved_providers
                 .iter()
                 .find(|p| p.provider == "claude")
                 .expect("claude entry");
-            assert!(updated_claude.has_key);
-            assert_eq!(updated_claude.masked_key, "sk-ant-••••9876");
-            assert_eq!(updated_claude.base_url, "https://custom-claude.example/v1");
-            assert_eq!(updated_claude.selected_model, "claude-opus-4-20250514");
-            assert_eq!(state.active_ai_model, "claude-opus-4-20250514");
+            assert!(!cleared_cross.has_key);
 
-            // Discovery prep falls back to DPAPI-decrypted key when UI passes None.
-            let (kind, disc_url, disc_key) = state
-                .prepare_ai_model_discovery("claude", "https://custom-claude.example/v1/", None)
-                .expect("discovery prep with stored DPAPI key");
-            assert_eq!(kind, AiProviderKind::Claude);
-            assert_eq!(disc_url, "https://custom-claude.example/v1");
-            assert_eq!(disc_key, secret_key);
+            // Re-save key on new origin so subsequent candidate & clear tests proceed cleanly.
+            state
+                .save_ai_provider_config(
+                    "claude",
+                    "https://custom-claude.example/v1",
+                    Some(secret_key),
+                    "claude-opus-4-20250514",
+                    false,
+                )
+                .expect("save key on custom origin");
 
             // Candidate key in UI overrides stored key for discovery without persisting.
             let (_, _, cand_key) = state

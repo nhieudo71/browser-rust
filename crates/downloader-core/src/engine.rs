@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -10,8 +12,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::hls::{fetch_m3u8_text, parse_m3u8, HlsPlaylist};
-use crate::security::{filename_from_url, resolve_output_path, sanitize_filename, validate_http_url};
+use crate::security::{
+    filename_from_url, resolve_output_path, resolve_system_curl, sanitize_filename,
+    validate_http_url, write_mark_of_the_web,
+};
+use crate::ytdlp::find_ffmpeg;
 use crate::DownloadError;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Minimum file size (1 MiB) before multi-threaded byte-range splitting is enabled.
 pub const MIN_MULTITHREAD_BYTES: u64 = 1_048_576;
@@ -184,8 +193,12 @@ pub fn probe_url_with_headers(
 ) -> Result<ProbeInfo, DownloadError> {
     let validated = validate_http_url(url)?;
 
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(resolve_system_curl());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args([
+        "-q",
+        "-g",
         "-sSI",
         "--proto",
         "=https,http",
@@ -309,12 +322,17 @@ fn extract_content_disposition_filename(header_val: &str) -> Option<String> {
     None
 }
 
-/// Checks (and caches) whether `ffmpeg` is available on `PATH`.
+/// Checks (and caches) whether `ffmpeg` is available via absolute/trusted path lookup.
 pub fn is_ffmpeg_available() -> bool {
     static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
     *FFMPEG_AVAILABLE.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
+        let Some(ffmpeg_bin) = find_ffmpeg() else {
+            return false;
+        };
+        let mut cmd = Command::new(ffmpeg_bin);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -476,6 +494,7 @@ where
         let assembled_path = temp_dir.path().join("assembled.part");
         concatenate_files(&chunk_paths, &assembled_path)?;
         move_file_atomic(&assembled_path, &final_path)?;
+        write_mark_of_the_web(&final_path);
 
         on_progress(DownloadProgressUpdate {
             received_bytes: total,
@@ -575,6 +594,7 @@ where
 
         let final_size = fs::metadata(&single_path).map(|m| m.len()).unwrap_or(0);
         move_file_atomic(&single_path, &final_path)?;
+        write_mark_of_the_web(&final_path);
 
         on_progress(DownloadProgressUpdate {
             received_bytes: final_size,
@@ -797,7 +817,7 @@ where
             strip_extension(&raw, ".m3u8")
         });
 
-    let final_path = if is_ffmpeg_available() {
+    let final_path = if is_ffmpeg_available() && !looks_like_text_playlist(&combined_ts) {
         let mp4_name = ensure_extension(&base_name, "mp4");
         let candidate_mp4 = resolve_output_path(&req.dest_dir, &mp4_name)?;
         match remux_to_mp4(&combined_ts, &candidate_mp4) {
@@ -817,6 +837,7 @@ where
         candidate_ts
     };
 
+    write_mark_of_the_web(&final_path);
     let final_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     on_progress(DownloadProgressUpdate {
         received_bytes: final_size,
@@ -829,24 +850,40 @@ where
     Ok(final_path)
 }
 
+fn looks_like_text_playlist(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 64];
+    let n = file.read(&mut header).unwrap_or(0);
+    let prefix = String::from_utf8_lossy(&header[..n])
+        .trim_start()
+        .to_ascii_lowercase();
+    prefix.starts_with("#extm3u")
+        || prefix.starts_with("ffconcat")
+        || prefix.starts_with("<?xml")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<!doctype")
+}
+
 /// Losslessly muxes a separate video file and audio file into `out_path` using
-/// `ffmpeg -y -i <video> -i <audio> -c copy -movflags +faststart <out>`.
+/// `ffmpeg -nostdin -protocol_whitelist file -y -i <video> -i <audio> -c copy -movflags +faststart <out>`.
 pub fn mux_video_and_audio(
     video_path: &Path,
     audio_path: &Path,
     out_path: &Path,
 ) -> Result<PathBuf, DownloadError> {
-    if !is_ffmpeg_available() {
-        return Err(DownloadError::FfmpegUnavailable);
-    }
+    let ffmpeg_bin = find_ffmpeg().ok_or(DownloadError::FfmpegUnavailable)?;
 
     let safe_video = safe_ffmpeg_path(video_path)?;
     let safe_audio = safe_ffmpeg_path(audio_path)?;
     let safe_out = safe_ffmpeg_output_path(out_path);
 
-    let output = Command::new("ffmpeg")
-        .arg("-y")
-        .arg("-i")
+    let mut cmd = Command::new(ffmpeg_bin);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .args(["-nostdin", "-protocol_whitelist", "file", "-y", "-i"])
         .arg(&safe_video)
         .arg("-i")
         .arg(&safe_audio)
@@ -863,16 +900,20 @@ pub fn mux_video_and_audio(
         });
     }
 
+    write_mark_of_the_web(out_path);
     Ok(out_path.to_path_buf())
 }
 
 fn remux_to_mp4(input_ts: &Path, output_mp4: &Path) -> Result<PathBuf, DownloadError> {
+    let ffmpeg_bin = find_ffmpeg().ok_or(DownloadError::FfmpegUnavailable)?;
     let safe_in = safe_ffmpeg_path(input_ts)?;
     let safe_out = safe_ffmpeg_output_path(output_mp4);
 
-    let output = Command::new("ffmpeg")
-        .arg("-y")
-        .arg("-i")
+    let mut cmd = Command::new(ffmpeg_bin);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .args(["-nostdin", "-protocol_whitelist", "file", "-y", "-i"])
         .arg(&safe_in)
         .args(["-c", "copy", "-movflags", "+faststart"])
         .arg(&safe_out)
@@ -924,8 +965,12 @@ fn download_single_chunk(
         return Err(DownloadError::Cancelled);
     }
 
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(resolve_system_curl());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args([
+        "-q",
+        "-g",
         "-fsSL",
         "--proto",
         "=https,http",

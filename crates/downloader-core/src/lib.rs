@@ -20,7 +20,8 @@ pub use engine::{
 };
 pub use hls::{fetch_and_parse_master, fetch_m3u8_text, parse_m3u8, HlsPlaylist, HlsVariant};
 pub use security::{
-    filename_from_url, resolve_output_path, sanitize_filename, validate_http_url, DEFAULT_FILENAME,
+    filename_from_url, is_private_or_loopback_host, resolve_output_path, resolve_system_curl,
+    sanitize_filename, validate_http_url, write_mark_of_the_web, DEFAULT_FILENAME,
     MAX_FILENAME_CHARS,
 };
 pub use ytdlp::{
@@ -154,9 +155,40 @@ mod tests {
         let lpt9 = sanitize_filename("LPT9.log");
         assert_eq!(lpt9, "_LPT9.log");
 
+        let con_space = sanitize_filename("CON .txt");
+        assert_eq!(con_space, "_CON .txt");
+
         assert_eq!(sanitize_filename(""), DEFAULT_FILENAME);
         assert_eq!(sanitize_filename("   ...  "), DEFAULT_FILENAME);
         assert_eq!(sanitize_filename("../../../"), DEFAULT_FILENAME);
+    }
+
+    #[test]
+    fn private_host_detection_and_system_curl_resolution() {
+        for priv_url in [
+            "http://127.0.0.1:8080/",
+            "http://localhost/test",
+            "https://sub.localhost/a",
+            "http://192.168.1.10/",
+            "http://10.0.0.1/",
+            "http://172.16.5.4/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:3000/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let parsed = validate_http_url(priv_url).expect("valid url");
+            assert!(
+                is_private_or_loopback_host(&parsed),
+                "expected private/loopback: {priv_url}"
+            );
+        }
+
+        let public = validate_http_url("https://cdn.example.com/video.m3u8").unwrap();
+        assert!(!is_private_or_loopback_host(&public));
+
+        let curl = resolve_system_curl();
+        #[cfg(target_os = "windows")]
+        assert!(curl.is_absolute());
     }
 
     #[test]

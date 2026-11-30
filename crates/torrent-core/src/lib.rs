@@ -73,13 +73,15 @@ pub struct TorrentSnapshot {
 #[derive(Clone)]
 struct SanitizingStorageFactory {
     base_dir: PathBuf,
+    output_folder: PathBuf,
     inner: FilesystemStorageFactory,
 }
 
 impl SanitizingStorageFactory {
-    fn new(base_dir: PathBuf) -> Self {
+    fn new(base_dir: PathBuf, output_folder: PathBuf) -> Self {
         Self {
             base_dir,
+            output_folder,
             inner: FilesystemStorageFactory::default(),
         }
     }
@@ -87,6 +89,7 @@ impl SanitizingStorageFactory {
 
 struct SanitizingStorage {
     base_dir: PathBuf,
+    output_folder: PathBuf,
     inner: FilesystemStorage,
 }
 
@@ -101,6 +104,7 @@ impl StorageFactory for SanitizingStorageFactory {
         let inner = self.inner.create(shared, metadata)?;
         Ok(SanitizingStorage {
             base_dir: self.base_dir.clone(),
+            output_folder: self.output_folder.clone(),
             inner,
         })
     }
@@ -120,6 +124,37 @@ impl TorrentStorage for SanitizingStorage {
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
     ) -> anyhow::Result<()> {
+        let output_folder = &self.output_folder;
+        if let (Ok(canon_base), Ok(canon_out)) = (
+            std::fs::canonicalize(&self.base_dir),
+            std::fs::canonicalize(output_folder),
+        ) && !canon_out.starts_with(&canon_base)
+        {
+            anyhow::bail!(
+                "Torrent output folder escapes base directory: {}",
+                canon_out.display()
+            );
+        } else if !output_folder.starts_with(&self.base_dir) {
+            anyhow::bail!(
+                "Torrent output folder outside base directory: {}",
+                output_folder.display()
+            );
+        }
+
+        if let Ok(rel_out) = output_folder.strip_prefix(&self.base_dir) {
+            for comp in rel_out.components() {
+                let std::path::Component::Normal(seg) = comp else {
+                    anyhow::bail!("Unsafe non-normal output subfolder component in torrent");
+                };
+                let seg_str = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF-8 output subfolder"))?;
+                if sanitize_path_component(seg_str).is_none() {
+                    anyhow::bail!("Unsafe output subfolder name blocked: {seg_str}");
+                }
+            }
+        }
+
         if metadata.file_infos.len() >= 2
             && let Some(name) = metadata.info.name()
         {
@@ -137,7 +172,7 @@ impl TorrentStorage for SanitizingStorage {
                 .relative_filename
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("non-UTF-8 relative filename in torrent"))?;
-            sanitize_relative_path(&self.base_dir, rel_str).map_err(|e| anyhow::anyhow!("{e}"))?;
+            sanitize_relative_path(output_folder, rel_str).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
         self.inner.init(shared, metadata)
@@ -545,9 +580,14 @@ impl TorrentManager {
             None
         };
 
-        let storage_factory = SanitizingStorageFactory::new(output_dir.clone()).boxed();
+        let expected_output_folder = match &sub_folder {
+            Some(sub) => output_dir.join(sub),
+            None => output_dir.clone(),
+        };
+        let storage_factory =
+            SanitizingStorageFactory::new(output_dir.clone(), expected_output_folder).boxed();
         let opts = AddTorrentOptions {
-            overwrite: true,
+            overwrite: false,
             output_folder: explicit_output_folder,
             sub_folder: if output_dir == session_base_dir {
                 sub_folder

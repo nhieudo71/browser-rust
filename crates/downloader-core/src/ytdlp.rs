@@ -18,13 +18,14 @@ use std::os::windows::process::CommandExt;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{DownloadControl, DownloadProgressState, DownloadProgressUpdate};
-use crate::security::validate_http_url;
+use crate::security::{validate_http_url, write_mark_of_the_web};
 use crate::DownloadError;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_PROBE_STDIO_BYTES: u64 = 4 * 1024 * 1024;
 const PROGRESS_PREFIX: &str = "BRPROG:";
 const FILE_PREFIX: &str = "BRFILE:";
 
@@ -153,6 +154,9 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             if let Some(found) = find_in_dir(&dir, names) {
                 return Some(found);
             }
@@ -203,6 +207,9 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             if let Some(found) = find_in_dir(&dir, names) {
                 return Some(found);
             }
@@ -397,7 +404,12 @@ pub fn probe_yt_dlp(url: &str, referer: Option<&str>) -> Result<YtDlpProbeResult
 
     let mut cmd = Command::new(&yt_dlp);
     apply_no_window(&mut cmd);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+    cmd.args([
+        "--ignore-config",
+        "--dump-single-json",
+        "--no-playlist",
+        "--no-warnings",
+    ]);
     if let Some(ref_val) = clean_header_value(referer) {
         cmd.args(["--referer", ref_val]);
     }
@@ -410,15 +422,15 @@ pub fn probe_yt_dlp(url: &str, referer: Option<&str>) -> Result<YtDlpProbeResult
 
     let stdout_handle = thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
-        if let Some(mut out) = stdout_pipe {
-            let _ = out.read_to_end(&mut buf);
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_PROBE_STDIO_BYTES).read_to_end(&mut buf);
         }
         buf
     });
     let stderr_handle = thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
-        if let Some(mut err) = stderr_pipe {
-            let _ = err.read_to_end(&mut buf);
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(MAX_PROBE_STDIO_BYTES).read_to_end(&mut buf);
         }
         buf
     });
@@ -499,6 +511,7 @@ where
     apply_no_window(&mut cmd);
 
     cmd.args([
+        "--ignore-config",
         "--newline",
         "--no-playlist",
         "--restrict-filenames",
@@ -659,6 +672,7 @@ where
     let final_size = fs::metadata(&canon_file)
         .map(|m| m.len())
         .unwrap_or(last_received);
+    write_mark_of_the_web(&canon_file);
     on_progress(DownloadProgressUpdate {
         received_bytes: final_size,
         total_bytes: Some(final_size),

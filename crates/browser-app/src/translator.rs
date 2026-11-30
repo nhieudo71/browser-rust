@@ -223,8 +223,16 @@ fn fetch_and_parse_google_translate(text: &str, target_lang: &str) -> Result<Str
         return Err("Refused non-HTTPS translation URL".to_string());
     }
 
-    let output = Command::new("curl.exe")
+    let mut cmd = Command::new(downloader_core::resolve_system_curl());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .args([
+            "-q",
+            "-g",
             "-fsSL",
             "--proto",
             "=https",
@@ -459,29 +467,32 @@ pub fn translate_batch(texts: &[String], target_lang: &str) -> Result<Vec<String
 }
 
 /// Builds a Content-WebView script that reads the current text selection and its viewport rect,
-/// posting `ContentIpcMessage::TranslateSelectionRequest` back to Rust.
-pub fn build_selection_translate_trigger_script() -> String {
-    r#"(() => {
+/// posting `ContentIpcMessage::TranslateSelectionRequest` tagged with `request_id` back to Rust.
+pub fn build_selection_translate_trigger_script(request_id: &str) -> String {
+    let req_id_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(() => {{
+  const __reqId = {req_id_json};
   if (!window.ipc || typeof window.ipc.postMessage !== 'function') return;
   let text = '';
   let rectX = 24;
   let rectY = 24;
 
   const sel = window.getSelection ? window.getSelection() : null;
-  if (sel && sel.rangeCount > 0) {
+  if (sel && sel.rangeCount > 0) {{
     const raw = sel.toString();
-    if (raw && raw.trim()) {
+    if (raw && raw.trim()) {{
       text = raw.trim();
       const range = sel.getRangeAt(0);
       const rect = range.getBoundingClientRect ? range.getBoundingClientRect() : null;
-      if (rect && (rect.width > 0 || rect.height > 0)) {
+      if (rect && (rect.width > 0 || rect.height > 0)) {{
         rectX = rect.left;
         rectY = rect.bottom + 8;
-      }
-    }
-  }
+      }}
+    }}
+  }}
 
-  if (!text) {
+  if (!text) {{
     const active = document.activeElement;
     if (
       active &&
@@ -489,30 +500,31 @@ pub fn build_selection_translate_trigger_script() -> String {
       typeof active.selectionStart === 'number' &&
       typeof active.selectionEnd === 'number' &&
       active.selectionEnd > active.selectionStart
-    ) {
+    ) {{
       const val = String(active.value || '').slice(active.selectionStart, active.selectionEnd).trim();
-      if (val) {
+      if (val) {{
         text = val;
         const rect = active.getBoundingClientRect ? active.getBoundingClientRect() : null;
-        if (rect) {
+        if (rect) {{
           rectX = rect.left;
           rectY = rect.bottom + 8;
-        }
-      }
-    }
-  }
+        }}
+      }}
+    }}
+  }}
 
   if (!text) return;
-  window.ipc.postMessage(JSON.stringify({
+  window.ipc.postMessage(JSON.stringify({{
     type: 'TranslateSelectionRequest',
-    payload: {
+    payload: {{
+      request_id: __reqId,
       text,
       rect_x: Number.isFinite(rectX) ? rectX : 24,
       rect_y: Number.isFinite(rectY) ? rectY : 24,
-    }
-  }));
-})();"#
-        .to_string()
+    }}
+  }}));
+}})();"#
+    )
 }
 
 /// Builds an XSS-safe Shadow-DOM popup script rendering `translated_text` strictly via `.textContent`
@@ -948,8 +960,9 @@ mod tests {
 
     #[test]
     fn js_helpers_avoid_innerhtml_and_use_weakmap_and_shadow_dom() {
-        let trigger = build_selection_translate_trigger_script();
+        let trigger = build_selection_translate_trigger_script("sel_1");
         assert!(trigger.contains("TranslateSelectionRequest"));
+        assert!(trigger.contains("sel_1"));
         assert!(trigger.contains("getSelection"));
 
         let popup = build_selection_popup_script("Xin chào <script>alert(1)</script>", 100.0, 200.0);

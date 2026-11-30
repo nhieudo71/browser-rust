@@ -1,5 +1,6 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
-use url::Url;
+use url::{Host, Url};
 
 use crate::DownloadError;
 
@@ -109,14 +110,100 @@ pub fn sanitize_filename(raw: &str) -> String {
         return DEFAULT_FILENAME.to_string();
     }
 
-    // Prefix Windows reserved device names (Win32 checks the prefix before the first `.`).
+    // Prefix Windows reserved device names (Win32 checks the prefix before the first `.`,
+    // stripping any trailing spaces before the dot).
     let first_stem = candidate.split('.').next().unwrap_or("");
-    let upper_stem = first_stem.to_ascii_uppercase();
+    let upper_stem = first_stem.trim_end().to_ascii_uppercase();
     if WINDOWS_RESERVED_NAMES.contains(&upper_stem.as_str()) {
         candidate = format!("_{candidate}");
     }
 
     candidate
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+/// Returns `true` if `url` targets `localhost`, `*.localhost`, loopback, RFC1918,
+/// link-local (`169.254/16`), CGNAT, or other non-public IP ranges.
+pub fn is_private_or_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower == "local"
+                || lower.ends_with(".local")
+            {
+                return true;
+            }
+            if let Ok(ip) = lower.parse::<IpAddr>() {
+                return match ip {
+                    IpAddr::V4(v4) => is_non_public_ipv4(v4),
+                    IpAddr::V6(v6) => is_non_public_ipv6(v6),
+                };
+            }
+            false
+        }
+        Some(Host::Ipv4(v4)) => is_non_public_ipv4(v4),
+        Some(Host::Ipv6(v6)) => is_non_public_ipv6(v6),
+        None => true,
+    }
+}
+
+/// Resolves the OS system `curl.exe` path so Windows never loads an untrusted `curl.exe` from CWD.
+pub fn resolve_system_curl() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["SystemRoot", "WINDIR"] {
+            if let Some(root) = std::env::var_os(var)
+                && !root.is_empty()
+            {
+                let candidate = PathBuf::from(root).join("System32").join("curl.exe");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32\curl.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("curl")
+    }
+}
+
+/// Writes the Windows Mark-of-the-Web (`:Zone.Identifier` ADS with `ZoneId=3`) onto `path`.
+pub fn write_mark_of_the_web(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
 }
 
 fn clamp_filename_length(name: &str, max_chars: usize) -> String {

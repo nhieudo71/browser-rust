@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use manifest::{ContentScriptRule, ParsedMv3Manifest, RunAt, parse_mv3_dir};
-pub use matcher::{glob_match, matches_include_glob, matches_pattern, matches_rules};
+pub use matcher::{
+    glob_match, matches_include_glob, matches_pattern, matches_rules, matches_script_rules,
+};
 pub use userscript::{ParsedUserscript, parse_userscript};
 
 /// Errors returned by `crates/extensions`.
@@ -32,7 +34,8 @@ pub enum ExtensionError {
 pub struct LoadedContentScript {
     pub matches: Vec<String>,
     pub exclude_matches: Vec<String>,
-    pub allow_include_globs: bool,
+    pub include_globs: Vec<String>,
+    pub exclude_globs: Vec<String>,
     pub css: Vec<String>,
     pub js: Vec<String>,
     pub run_at: RunAt,
@@ -102,7 +105,8 @@ impl ExtensionManager {
             .map(|rule| LoadedContentScript {
                 matches: rule.matches,
                 exclude_matches: rule.exclude_matches,
-                allow_include_globs: false,
+                include_globs: Vec::new(),
+                exclude_globs: Vec::new(),
                 css: rule.css_sources,
                 js: rule.js_sources,
                 run_at: rule.run_at,
@@ -142,9 +146,6 @@ impl ExtensionManager {
         let id = deterministic_id("us", path);
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
-        let mut all_patterns = parsed.matches;
-        all_patterns.extend(parsed.includes);
-
         let loaded = LoadedExtension {
             id: id.clone(),
             name: parsed.name,
@@ -156,9 +157,10 @@ impl ExtensionManager {
             has_popup: false,
             popup_path: None,
             scripts: vec![LoadedContentScript {
-                matches: all_patterns,
-                exclude_matches: parsed.excludes,
-                allow_include_globs: true,
+                matches: parsed.matches,
+                exclude_matches: parsed.exclude_matches,
+                include_globs: parsed.includes,
+                exclude_globs: parsed.excludes,
                 css: Vec::new(),
                 js: vec![parsed.code],
                 run_at: parsed.run_at,
@@ -224,11 +226,12 @@ impl ExtensionManager {
                 continue;
             }
             for script in &ext.scripts {
-                if matches_rules(
+                if matches_script_rules(
                     &script.matches,
                     &script.exclude_matches,
+                    &script.include_globs,
+                    &script.exclude_globs,
                     url,
-                    script.allow_include_globs,
                 ) && (!script.css.is_empty() || !script.js.is_empty())
                 {
                     payloads.push(InjectionPayload {
@@ -244,17 +247,14 @@ impl ExtensionManager {
     }
 }
 
-/// Builds a JS snippet that injects `<style data-ext-id="...">` into the document.
-pub fn build_css_injection_script(extension_id: &str, css: &str) -> String {
-    let ext_id_json = serde_json::to_string(extension_id).unwrap_or_else(|_| "\"\"".to_string());
+/// Builds a JS snippet that injects extension CSS into the document without exposing `extension_id`.
+pub fn build_css_injection_script(_extension_id: &str, css: &str) -> String {
     let css_json = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(() => {{
-  const id = {ext_id_json};
   const cssText = {css_json};
   if (!cssText) return;
   const style = document.createElement('style');
-  style.setAttribute('data-ext-id', id);
   style.textContent = cssText;
   (document.head || document.documentElement).appendChild(style);
 }})();"#
@@ -262,22 +262,29 @@ pub fn build_css_injection_script(extension_id: &str, css: &str) -> String {
 }
 
 /// Wraps an extension/userscript JS body in an isolated IIFE with `browser.storage.local`,
-/// `chrome.storage.local`, `GM_getValue`, and `GM_setValue` backed by `window.ipc.postMessage`.
-pub fn build_storage_bridge_script(extension_id: &str, script_body: &str) -> String {
+/// `chrome.storage.local`, `GM_getValue`, and `GM_setValue` backed by a capability-bound
+/// `window.ipc.postMessage` bridge.
+pub fn build_storage_bridge_script(extension_id: &str, auth_token: &str, script_body: &str) -> String {
     let ext_id_json = serde_json::to_string(extension_id).unwrap_or_else(|_| "\"\"".to_string());
+    let token_json = serde_json::to_string(auth_token).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(() => {{
   const __extId = {ext_id_json};
+  const __authToken = {token_json};
+  const __postMessage = window.ipc && typeof window.ipc.postMessage === 'function'
+    ? window.ipc.postMessage.bind(window.ipc)
+    : null;
+  const __stringify = JSON.stringify;
   window.__browserRustExtCallbacks = window.__browserRustExtCallbacks || {{}};
 
   function callStorage(type, payload) {{
     return new Promise((resolve) => {{
-      const request_id = __extId + "_" + Math.random().toString(36).slice(2) + "_" + Date.now();
+      const request_id = "extcb_" + Math.random().toString(36).slice(2) + "_" + Date.now();
       window.__browserRustExtCallbacks[request_id] = resolve;
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
-        window.ipc.postMessage(JSON.stringify({{
+      if (__postMessage) {{
+        __postMessage(__stringify({{
           type,
-          payload: {{ request_id, extension_id: __extId, ...payload }}
+          payload: {{ request_id, extension_id: __extId, auth_token: __authToken, ...payload }}
         }}));
       }} else {{
         delete window.__browserRustExtCallbacks[request_id];
@@ -385,11 +392,35 @@ mod tests {
 
     #[test]
     fn bridge_script_includes_storage_and_gm_shims() {
-        let wrapped = build_storage_bridge_script("mv3_123", "console.log('ok');");
+        let wrapped = build_storage_bridge_script("mv3_123", "tok_abc", "console.log('ok');");
         assert!(wrapped.contains("ExtensionStorageGet"));
         assert!(wrapped.contains("ExtensionStorageSet"));
+        assert!(wrapped.contains("tok_abc"));
         assert!(wrapped.contains("GM_getValue"));
         assert!(wrapped.contains("GM_setValue"));
         assert!(wrapped.contains("console.log('ok');"));
+        assert!(!build_css_injection_script("mv3_123", "body{}").contains("data-ext-id"));
+    }
+
+    #[test]
+    fn userscript_match_does_not_leak_across_domains_or_exclude_match() {
+        let us_file = temp_path("scope_test.user.js");
+        std::fs::write(
+            &us_file,
+            "// ==UserScript==\n// @name Scoped\n// @match https://*.bank.com/*\n// @exclude-match https://auth.bank.com/*\n// ==/UserScript==\nconsole.log(1);",
+        )
+        .unwrap();
+
+        let mut mgr = ExtensionManager::new();
+        mgr.install_from_path(&us_file).unwrap();
+
+        assert_eq!(
+            mgr.matching_payloads_for_url("https://app.bank.com/dash").len(),
+            1
+        );
+        assert!(mgr.matching_payloads_for_url("https://auth.bank.com/login").is_empty());
+        assert!(mgr.matching_payloads_for_url("https://evil.com/.bank.com/").is_empty());
+
+        let _ = std::fs::remove_file(&us_file);
     }
 }

@@ -3,14 +3,20 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adblock_core::{AdblockEngine, default_filters_dir};
+use downloader_core::resolve_system_curl;
 use tao::event_loop::EventLoopProxy;
 
 use crate::tab_manager::UserEvent;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const EASYLIST_URL: &str = "https://easylist.to/easylist/easylist.txt";
 const EASYPRIVACY_URL: &str = "https://easylist.to/easylist/easyprivacy.txt";
@@ -52,6 +58,8 @@ fn curl_filter_args(url: &str, dest_path: &Path) -> Result<Vec<String>, String> 
         return Err("Refused non-HTTPS filter list URL".to_string());
     }
     Ok(vec![
+        "-q".to_string(),
+        "-g".to_string(),
         "-fsSL".to_string(),
         "--proto".to_string(),
         "=https".to_string(),
@@ -73,7 +81,10 @@ fn download_with_curl(url: &str, dest_path: &Path) -> Result<(), String> {
     let _ = fs::remove_file(&tmp_path);
 
     let args = curl_filter_args(url, &tmp_path)?;
-    let output = Command::new("curl.exe")
+    let mut cmd = Command::new(resolve_system_curl());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
         .args(&args)
         .output()
         .map_err(|e| format!("failed to launch curl.exe: {e}"))?;

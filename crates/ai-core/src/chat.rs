@@ -29,7 +29,7 @@ pub struct AiMessage {
 }
 
 /// Provider-agnostic chat completion request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AiChatRequest {
     pub provider: AiProviderKind,
     pub base_url: String,
@@ -37,6 +37,26 @@ pub struct AiChatRequest {
     pub model: String,
     pub messages: Vec<AiMessage>,
     pub system_prompt: Option<String>,
+}
+
+impl std::fmt::Debug for AiChatRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiChatRequest")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &if self.api_key.trim().is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("model", &self.model)
+            .field("messages", &self.messages)
+            .field("system_prompt", &self.system_prompt)
+            .finish()
+    }
 }
 
 /// Incremental UTF-8 line buffer over arbitrary byte chunks.
