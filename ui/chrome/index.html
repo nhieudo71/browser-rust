@@ -383,6 +383,38 @@
           </div>
         </div>
         <div id="media-videos-pane" class="media-pane">
+          <div class="ytdlp-box">
+            <div class="ytdlp-header-row">
+              <span class="ytdlp-title">yt-dlp Video Downloader</span>
+              <span id="ytdlp-status-badge" class="ytdlp-badge">Checking yt-dlp...</span>
+            </div>
+            <div class="ytdlp-row">
+              <input
+                id="ytdlp-url-input"
+                class="drawer-search-input ytdlp-url-input"
+                type="text"
+                spellcheck="false"
+                placeholder="Dán link video (YouTube, TikTok, Facebook, Vimeo...)"
+                aria-label="Video URL for yt-dlp"
+              />
+              <select id="ytdlp-quality-select" class="settings-select ytdlp-quality-select" aria-label="Video quality">
+                <option value="best">Tốt nhất (MP4)</option>
+                <option value="p1080">1080p</option>
+                <option value="p720">720p</option>
+                <option value="p480">480p</option>
+                <option value="audio_mp3">Chỉ âm thanh (MP3)</option>
+              </select>
+            </div>
+            <div class="ytdlp-actions-row">
+              <button id="btn-ytdlp-probe" class="btn-secondary" type="button">
+                Dò Video
+              </button>
+              <button id="btn-ytdlp-download" class="btn-primary" type="button">
+                Tải bằng yt-dlp
+              </button>
+            </div>
+            <div id="ytdlp-probe-result" class="ytdlp-probe-result hidden"></div>
+          </div>
           <div id="media-videos-list" class="drawer-list"></div>
         </div>
         <div id="media-images-pane" class="media-pane hidden">

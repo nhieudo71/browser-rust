@@ -99,6 +99,12 @@ pub fn map_resource_context(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'sta
     }
 }
 
+/// Returns `true` for resource contexts that must never be blocked so top-level
+/// document navigations and real-time WebSockets (e.g. web chat apps) are uninterrupted.
+pub fn should_skip_resource_context(request_type: &str) -> bool {
+    matches!(request_type, "document" | "websocket")
+}
+
 /// Attaches a WebView2 `WebResourceRequested` ad-blocking interceptor to a Content `WebView`.
 #[cfg(target_os = "windows")]
 pub fn attach_adblock_interceptor(
@@ -134,6 +140,9 @@ pub fn attach_adblock_interceptor(
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
             args.ResourceContext(&mut context)?;
             let request_type = map_resource_context(context);
+            if should_skip_resource_context(request_type) {
+                return Ok(());
+            }
 
             let mut source_url = String::new();
             if let Ok(headers) = request.Headers() {
@@ -301,5 +310,14 @@ mod tests {
             "https://news.example.org/",
             "script"
         ));
+    }
+
+    #[test]
+    fn skips_document_and_websocket_resource_contexts() {
+        assert!(should_skip_resource_context("document"));
+        assert!(should_skip_resource_context("websocket"));
+        assert!(!should_skip_resource_context("script"));
+        assert!(!should_skip_resource_context("xmlhttprequest"));
+        assert!(!should_skip_resource_context("image"));
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -6,16 +7,27 @@ use std::sync::{
 
 use adblock_core::AdblockEngine;
 use ai_core::DiscoveredModel;
-use downloader_core::HlsVariant;
+use downloader_core::{HlsVariant, YtDlpProbeResult};
 use storage::DownloadState;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event_loop::EventLoopProxy,
     window::{Window, WindowId},
 };
-use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+use webview2_com::{
+    Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE,
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        ICoreWebView2_8,
+    },
+    PermissionRequestedEventHandler,
+};
 #[cfg(target_os = "windows")]
 use windows_core::Interface;
 #[cfg(target_os = "windows")]
@@ -291,14 +303,36 @@ pub fn is_magnet_uri(raw: &str) -> bool {
     raw.trim_start().to_ascii_lowercase().starts_with("magnet:")
 }
 
-/// Returns `true` only for `about:blank` and `http:` / `https:` URLs.
+/// Returns the persistent WebView2 profile folder under `%LOCALAPPDATA%\BrowserRust\webview2_profile`.
+pub fn default_webview_profile_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("BrowserRust").join("webview2_profile")
+}
+
+/// Returns `true` for `about:blank`, `about:srcdoc`, `http:`, `https:`, and `blob:http(s)://...` URLs.
 pub fn is_allowed_navigation_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("about:blank") {
+    if trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
+    {
         return true;
     }
     match url::Url::parse(trimmed) {
-        Ok(parsed) => matches!(parsed.scheme(), "http" | "https"),
+        Ok(parsed) => match parsed.scheme() {
+            "http" | "https" => true,
+            "blob" => {
+                let Some((_, inner)) = trimmed.split_once(':') else {
+                    return false;
+                };
+                match url::Url::parse(inner.trim_start()) {
+                    Ok(inner_url) => matches!(inner_url.scheme(), "http" | "https"),
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        },
         Err(_) => false,
     }
 }
@@ -496,6 +530,35 @@ fn attach_fullscreen_handler(
     Ok(())
 }
 
+/// Attaches a WebView2 `PermissionRequested` handler allowing standard web-app capabilities
+/// (clipboard read, notifications, mic/camera, file access, multi-download).
+#[cfg(target_os = "windows")]
+fn attach_permission_handler(webview: &WebView) -> wry::Result<()> {
+    let core_webview = webview.webview();
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+        unsafe { args.PermissionKind(&mut kind)? };
+        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+            || kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+            || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
+            || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+            || kind == COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
+            || kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
+        {
+            unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)? };
+        }
+        Ok(())
+    }));
+
+    let mut token = 0i64;
+    unsafe { core_webview.add_PermissionRequested(&handler, &mut token) }
+        .map_err(|e| wry::Error::from(windows::core::Error::from(e)))?;
+    Ok(())
+}
+
 /// Events dispatched to the `tao` main event loop from WebView callbacks.
 #[derive(Debug)]
 pub enum UserEvent {
@@ -530,6 +593,10 @@ pub enum UserEvent {
     NavigationRequested {
         window_id: WindowId,
         tab_id: u64,
+        url: String,
+    },
+    OpenUrlInNewTab {
+        window_id: WindowId,
         url: String,
     },
     AdBlocked {
@@ -640,6 +707,12 @@ pub enum UserEvent {
         error: Option<String>,
     },
     TorrentProgressTick,
+    YtDlpProbeReady {
+        window_id: WindowId,
+        url: String,
+        result: Option<YtDlpProbeResult>,
+        error: Option<String>,
+    },
 }
 
 /// Entry stored in the LIFO closed-tabs stack for `Ctrl+Shift+T` (`ReopenClosedTab`).
@@ -866,6 +939,7 @@ pub struct TabManager {
     html5_fullscreen_active: Arc<AtomicBool>,
     proxy: EventLoopProxy<UserEvent>,
     adblock_engine: Arc<AdblockEngine>,
+    web_context: WebContext,
     default_unlock_copy: bool,
 }
 
@@ -880,6 +954,13 @@ impl TabManager {
         initial_url: Option<&str>,
         default_unlock_copy: bool,
     ) -> wry::Result<Self> {
+        let web_context = if is_incognito {
+            WebContext::new(None)
+        } else {
+            let profile_dir = default_webview_profile_dir();
+            let _ = std::fs::create_dir_all(&profile_dir);
+            WebContext::new(Some(profile_dir))
+        };
         let mut manager = Self {
             window_id: window.id(),
             is_incognito,
@@ -895,6 +976,7 @@ impl TabManager {
             html5_fullscreen_active: Arc::new(AtomicBool::new(false)),
             proxy,
             adblock_engine,
+            web_context,
             default_unlock_copy,
         };
         let first_id = manager.create_tab(window, initial_url)?;
@@ -994,12 +1076,21 @@ impl TabManager {
         let proxy_load = self.proxy.clone();
         let proxy_title = self.proxy.clone();
         let proxy_nav = self.proxy.clone();
+        let proxy_new_win = self.proxy.clone();
         let proxy_ipc = self.proxy.clone();
 
-        let mut builder = WebViewBuilder::new()
+        let builder = if self.is_incognito {
+            WebViewBuilder::new().with_incognito(true)
+        } else {
+            WebViewBuilder::new_with_web_context(&mut self.web_context)
+        };
+
+        let builder = builder
             .with_url(&target_url)
             .with_bounds(bounds)
             .with_visible(true)
+            .with_clipboard(true)
+            .with_autoplay(true)
             .with_initialization_script(CONTENT_FIND_IN_PAGE_INIT_JS)
             .with_initialization_script(CONTENT_MEDIA_HOOK_INIT_JS)
             .with_initialization_script(CONTENT_TRANSLATE_INIT_JS)
@@ -1053,11 +1144,29 @@ impl TabManager {
                 } else {
                     false
                 }
+            })
+            .with_new_window_req_handler(move |popup_url, features| {
+                if is_magnet_uri(&popup_url) {
+                    let _ = proxy_new_win.send_event(UserEvent::MagnetLinkRequested {
+                        window_id,
+                        uri: popup_url,
+                    });
+                    return NewWindowResponse::Deny;
+                }
+                if !is_allowed_navigation_url(&popup_url) {
+                    return NewWindowResponse::Deny;
+                }
+                if features.size.is_some()
+                    || popup_url.trim().eq_ignore_ascii_case("about:blank")
+                {
+                    return NewWindowResponse::Allow;
+                }
+                let _ = proxy_new_win.send_event(UserEvent::OpenUrlInNewTab {
+                    window_id,
+                    url: popup_url,
+                });
+                NewWindowResponse::Deny
             });
-
-        if self.is_incognito {
-            builder = builder.with_incognito(true);
-        }
 
         let webview = builder.build_as_child(window)?;
 
@@ -1102,6 +1211,11 @@ impl TabManager {
         #[cfg(target_os = "windows")]
         if let Err(err) = attach_fullscreen_handler(&webview, window_id, tab_id, self.proxy.clone()) {
             eprintln!("Warning: failed to attach fullscreen handler for tab {tab_id}: {err}");
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Err(err) = attach_permission_handler(&webview) {
+            eprintln!("Warning: failed to attach permission handler for tab {tab_id}: {err}");
         }
 
         let is_translated = Arc::new(AtomicBool::new(false));
@@ -1957,7 +2071,13 @@ mod tests {
         assert!(!is_allowed_navigation_url("data:text/html,<script>alert(1)</script>"));
         assert!(!is_allowed_navigation_url("ms-msedge:settings"));
         assert!(!is_allowed_navigation_url("edge://settings"));
-        assert!(!is_allowed_navigation_url("about:srcdoc"));
+        assert!(is_allowed_navigation_url("about:srcdoc"));
+        assert!(is_allowed_navigation_url("  about:srcdoc  "));
+        assert!(is_allowed_navigation_url("blob:https://chat.zalo.me/1234-5678"));
+        assert!(is_allowed_navigation_url("blob:http://localhost:8080/abcd"));
+        assert!(!is_allowed_navigation_url("blob:null/1234"));
+        assert!(!is_allowed_navigation_url("blob:file:///C:/secret.txt"));
+        assert!(!is_allowed_navigation_url("blob:javascript:alert(1)"));
         assert!(!is_allowed_navigation_url("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"));
         assert!(!is_allowed_navigation_url("not a url"));
 

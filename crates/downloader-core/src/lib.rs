@@ -8,6 +8,7 @@
 pub mod engine;
 pub mod hls;
 pub mod security;
+pub mod ytdlp;
 
 use thiserror::Error;
 
@@ -21,6 +22,11 @@ pub use hls::{fetch_and_parse_master, fetch_m3u8_text, parse_m3u8, HlsPlaylist, 
 pub use security::{
     filename_from_url, resolve_output_path, sanitize_filename, validate_http_url, DEFAULT_FILENAME,
     MAX_FILENAME_CHARS,
+};
+pub use ytdlp::{
+    download_with_yt_dlp, find_ffmpeg, find_yt_dlp, format_selector_for_quality,
+    parse_yt_dlp_json, parse_yt_dlp_progress_line, probe_yt_dlp, YtDlpFormatInfo,
+    YtDlpProbeResult, YtDlpQuality,
 };
 
 /// Errors returned by `downloader-core` operations.
@@ -46,6 +52,9 @@ pub enum DownloadError {
 
     #[error("ffmpeg is not available on PATH")]
     FfmpegUnavailable,
+
+    #[error("yt-dlp is not available on PATH")]
+    YtDlpUnavailable,
 
     #[error("{program} failed (exit code {code:?}): {stderr}")]
     ProcessFailed {

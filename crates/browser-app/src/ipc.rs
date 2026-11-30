@@ -1,4 +1,5 @@
 use ai_core::DiscoveredModel;
+use downloader_core::YtDlpProbeResult;
 use serde::{Deserialize, Serialize};
 use storage::{
     AiConversationRecord, AiMessageRecord, AiProviderPublicConfig, Bookmark, DownloadEntry,
@@ -33,6 +34,8 @@ pub struct DownloadItemView {
     pub seeds: Option<u32>,
     #[serde(default)]
     pub is_torrent: bool,
+    #[serde(default)]
+    pub is_ytdlp: bool,
 }
 
 impl DownloadItemView {
@@ -44,6 +47,7 @@ impl DownloadItemView {
             peers: None,
             seeds: None,
             is_torrent: false,
+            is_ytdlp: false,
         }
     }
 }
@@ -234,6 +238,21 @@ pub enum IpcCommand {
     AiSetActiveProvider {
         provider: String,
     },
+    YtDlpCheckStatus,
+    YtDlpProbe {
+        url: String,
+        #[serde(default)]
+        referer: Option<String>,
+    },
+    YtDlpDownload {
+        url: String,
+        #[serde(default)]
+        quality: Option<String>,
+        #[serde(default)]
+        referer: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
 }
 
 /// Restricted messages sent from Content WebViews to the Rust core.
@@ -274,6 +293,11 @@ pub enum ContentIpcMessage {
         title: String,
         url: String,
         text: String,
+    },
+    FloatingDownloadRequested {
+        page_url: String,
+        #[serde(default)]
+        video_url: Option<String>,
     },
 }
 
@@ -380,6 +404,16 @@ pub enum IpcEvent {
     AiModelsDiscovered {
         provider: String,
         models: Vec<DiscoveredModel>,
+        error: Option<String>,
+    },
+    YtDlpStatus {
+        available: bool,
+        ytdlp_path: Option<String>,
+        ffmpeg_available: bool,
+    },
+    YtDlpProbeResult {
+        url: String,
+        result: Option<YtDlpProbeResult>,
         error: Option<String>,
     },
 }
@@ -742,6 +776,7 @@ mod tests {
             peers: None,
             seeds: None,
             is_torrent: false,
+            is_ytdlp: false,
         };
         let downloads_event = IpcEvent::DownloadsData {
             items: vec![download_item.clone()],
@@ -1054,6 +1089,7 @@ mod tests {
             peers: Some(14),
             seeds: Some(6),
             is_torrent: true,
+            is_ytdlp: false,
         };
         let json = serde_json::to_string(&view).expect("serialize torrent view");
         let parsed: DownloadItemView = serde_json::from_str(&json).expect("deserialize view");
@@ -1262,5 +1298,88 @@ mod tests {
         let decoded_discovered: IpcEvent =
             serde_json::from_str(&discovered_json).expect("deserialize AiModelsDiscovered");
         assert_eq!(decoded_discovered, discovered_event);
+    }
+
+    #[test]
+    fn ytdlp_ipc_commands_events_and_floating_content_ipc_round_trip() {
+        let cmd_cases = [
+            (r#"{"type":"YtDlpCheckStatus"}"#, IpcCommand::YtDlpCheckStatus),
+            (
+                r#"{"type":"YtDlpProbe","payload":{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","referer":null}}"#,
+                IpcCommand::YtDlpProbe {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                    referer: None,
+                },
+            ),
+            (
+                r#"{"type":"YtDlpDownload","payload":{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","quality":"p720","referer":"https://www.youtube.com/","title":"Sample"}}"#,
+                IpcCommand::YtDlpDownload {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                    quality: Some("p720".to_string()),
+                    referer: Some("https://www.youtube.com/".to_string()),
+                    title: Some("Sample".to_string()),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cmd_cases {
+            let parsed: IpcCommand = serde_json::from_str(raw).expect("parse ytdlp command");
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&parsed).expect("serialize ytdlp command");
+            let reparsed: IpcCommand =
+                serde_json::from_str(&encoded).expect("reparse ytdlp command");
+            assert_eq!(reparsed, expected);
+        }
+
+        let status_event = IpcEvent::YtDlpStatus {
+            available: true,
+            ytdlp_path: Some("C:\\Python311\\Scripts\\yt-dlp.exe".to_string()),
+            ffmpeg_available: true,
+        };
+        let status_json = serde_json::to_string(&status_event).expect("serialize YtDlpStatus");
+        assert_eq!(
+            serde_json::from_str::<IpcEvent>(&status_json).expect("deserialize YtDlpStatus"),
+            status_event
+        );
+
+        let probe_event = IpcEvent::YtDlpProbeResult {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            result: Some(YtDlpProbeResult {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                title: "Sample".to_string(),
+                uploader: Some("Author".to_string()),
+                duration_secs: Some(90),
+                thumbnail: None,
+                formats: vec![],
+                extractor: Some("Youtube".to_string()),
+            }),
+            error: None,
+        };
+        let probe_json = serde_json::to_string(&probe_event).expect("serialize YtDlpProbeResult");
+        assert_eq!(
+            serde_json::from_str::<IpcEvent>(&probe_json).expect("deserialize YtDlpProbeResult"),
+            probe_event
+        );
+
+        let floating_raw = r#"{"type":"FloatingDownloadRequested","payload":{"page_url":"https://www.youtube.com/watch?v=abc","video_url":null}}"#;
+        let floating_parsed: ContentIpcMessage =
+            serde_json::from_str(floating_raw).expect("parse FloatingDownloadRequested");
+        assert_eq!(
+            floating_parsed,
+            ContentIpcMessage::FloatingDownloadRequested {
+                page_url: "https://www.youtube.com/watch?v=abc".to_string(),
+                video_url: None,
+            }
+        );
+
+        for privileged in [
+            r#"{"type":"YtDlpDownload","payload":{"url":"https://www.youtube.com/watch?v=abc"}}"#,
+            r#"{"type":"YtDlpProbe","payload":{"url":"https://www.youtube.com/watch?v=abc"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ContentIpcMessage>(privileged).is_err(),
+                "ContentIpcMessage must reject privileged yt-dlp command: {privileged}"
+            );
+        }
     }
 }

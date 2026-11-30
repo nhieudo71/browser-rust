@@ -11,8 +11,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use downloader_core::{
-    DownloadControl, DownloadProgressState, DownloadRequest, download_file_segmented,
-    download_hls_playlist,
+    DownloadControl, DownloadProgressState, DownloadRequest, YtDlpQuality, download_file_segmented,
+    download_hls_playlist, download_with_yt_dlp,
 };
 use storage::DownloadState;
 use tao::{event_loop::EventLoopProxy, window::WindowId};
@@ -157,6 +157,93 @@ pub fn spawn_multi_thread_download(
         } else {
             download_file_segmented(&request, Arc::clone(&control), on_progress)
         };
+
+        match result {
+            Ok(final_path) => {
+                let final_size = std::fs::metadata(&final_path)
+                    .map(|m| m.len().min(i64::MAX as u64) as i64)
+                    .unwrap_or(0);
+                let _ = proxy.send_event(UserEvent::MultiThreadDownloadProgress {
+                    window_id,
+                    download_id,
+                    received_bytes: final_size,
+                    total_bytes: final_size,
+                    speed_bytes_per_sec: 0,
+                    active_threads: 0,
+                    state: DownloadState::Completed,
+                    save_path: Some(final_path.to_string_lossy().to_string()),
+                    error: None,
+                });
+            }
+            Err(downloader_core::DownloadError::Cancelled) => {
+                let _ = proxy.send_event(UserEvent::MultiThreadDownloadProgress {
+                    window_id,
+                    download_id,
+                    received_bytes: 0,
+                    total_bytes: 0,
+                    speed_bytes_per_sec: 0,
+                    active_threads: 0,
+                    state: DownloadState::Cancelled,
+                    save_path: None,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let _ = proxy.send_event(UserEvent::MultiThreadDownloadProgress {
+                    window_id,
+                    download_id,
+                    received_bytes: 0,
+                    total_bytes: 0,
+                    speed_bytes_per_sec: 0,
+                    active_threads: 0,
+                    state: DownloadState::Interrupted,
+                    save_path: None,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    });
+}
+
+/// Spawns a background `yt-dlp` video/audio download via `downloader-core`, streaming
+/// progress updates and completion path back to the main event loop.
+pub fn spawn_yt_dlp_download(
+    window_id: WindowId,
+    download_id: i64,
+    url: String,
+    dest_dir: PathBuf,
+    quality: YtDlpQuality,
+    referer: Option<String>,
+    control: Arc<DownloadControl>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    std::thread::spawn(move || {
+        let proxy_cb = proxy.clone();
+        let on_progress = move |update: downloader_core::DownloadProgressUpdate| {
+            let _ = proxy_cb.send_event(UserEvent::MultiThreadDownloadProgress {
+                window_id,
+                download_id,
+                received_bytes: update.received_bytes.min(i64::MAX as u64) as i64,
+                total_bytes: update
+                    .total_bytes
+                    .unwrap_or(0)
+                    .min(i64::MAX as u64) as i64,
+                speed_bytes_per_sec: update.speed_bytes_per_sec,
+                active_threads: update.active_threads,
+                state: map_core_progress_state(update.state),
+                save_path: None,
+                error: None,
+            });
+        };
+
+        let result = download_with_yt_dlp(
+            &url,
+            &dest_dir,
+            quality,
+            referer.as_deref(),
+            &control,
+            on_progress,
+        );
 
         match result {
             Ok(final_path) => {

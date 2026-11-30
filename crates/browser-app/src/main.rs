@@ -20,7 +20,8 @@ use std::sync::atomic::AtomicBool;
 use adblock_core::AdblockEngine;
 use ai_core::{AiChatRequest, AiProviderKind};
 use downloader_core::{
-    DownloadControl, DownloadRequest, filename_from_url, sanitize_filename, validate_http_url,
+    DownloadControl, DownloadRequest, YtDlpQuality, filename_from_url, find_ffmpeg, find_yt_dlp,
+    probe_yt_dlp, sanitize_filename, validate_http_url,
 };
 use extensions::ExtensionManager;
 use torrent_core::{TorrentManager, TorrentSnapshot, TorrentStatus};
@@ -82,6 +83,7 @@ struct DownloadTelemetry {
     peers: Option<u32>,
     seeds: Option<u32>,
     is_torrent: bool,
+    is_ytdlp: bool,
 }
 
 struct AppState {
@@ -390,6 +392,7 @@ impl AppState {
                 peers: tel.peers,
                 seeds: tel.seeds,
                 is_torrent: tel.is_torrent,
+                is_ytdlp: tel.is_ytdlp,
             }
         } else {
             DownloadItemView::from_entry(entry)
@@ -755,6 +758,7 @@ impl BrowserWindowState {
                 peers: tel.peers,
                 seeds: tel.seeds,
                 is_torrent: tel.is_torrent,
+                is_ytdlp: tel.is_ytdlp,
             }
         } else {
             DownloadItemView::from_entry(entry)
@@ -1367,6 +1371,7 @@ fn start_media_download(
         peers: None,
         seeds: None,
         is_torrent: false,
+        is_ytdlp: false,
     };
 
     let (download_id, view) = if win.is_incognito {
@@ -1405,6 +1410,147 @@ fn start_media_download(
         download_id,
         req,
         effective_is_hls,
+        control,
+        proxy.clone(),
+    );
+
+    Ok(())
+}
+
+fn spawn_yt_dlp_probe_task(
+    window_id: WindowId,
+    proxy: &EventLoopProxy<UserEvent>,
+    url: String,
+    referer: Option<String>,
+) {
+    let trimmed = url.trim().to_string();
+    if let Err(err) = validate_http_url(&trimmed) {
+        let _ = proxy.send_event(UserEvent::YtDlpProbeReady {
+            window_id,
+            url: trimmed,
+            result: None,
+            error: Some(err.to_string()),
+        });
+        return;
+    }
+
+    let bg_proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let (result, error) = match probe_yt_dlp(&trimmed, referer.as_deref()) {
+            Ok(info) => (Some(info), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let _ = bg_proxy.send_event(UserEvent::YtDlpProbeReady {
+            window_id,
+            url: trimmed,
+            result,
+            error,
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_yt_dlp_download(
+    window_id: WindowId,
+    win: &mut BrowserWindowState,
+    app_state: &mut AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+    url: &str,
+    quality: Option<String>,
+    referer: Option<String>,
+    title: Option<String>,
+) -> Result<(), String> {
+    let parsed = validate_http_url(url).map_err(|e| e.to_string())?;
+    let parsed_quality = quality
+        .as_deref()
+        .map(YtDlpQuality::from_str_lossy)
+        .unwrap_or_default();
+
+    let ext = if parsed_quality == YtDlpQuality::AudioMp3 {
+        "mp3"
+    } else {
+        "mp4"
+    };
+    let safe_name = match title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_title) => {
+            let clean = sanitize_filename(raw_title);
+            let lower = clean.to_ascii_lowercase();
+            if lower.ends_with(".mp4") || lower.ends_with(".mp3") || lower.ends_with(".mkv") || lower.ends_with(".webm") {
+                clean
+            } else {
+                format!("{clean}.{ext}")
+            }
+        }
+        None => {
+            let fallback = filename_from_url(&parsed);
+            let clean = sanitize_filename(&fallback);
+            if clean.contains('.') {
+                clean
+            } else {
+                format!("{clean}.{ext}")
+            }
+        }
+    };
+
+    let dest_dir = download_manager::default_downloads_dir();
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let initial_save_path = dest_dir.join(&safe_name).to_string_lossy().to_string();
+
+    let effective_referer = referer
+        .filter(|r| validate_http_url(r).is_ok())
+        .or_else(|| {
+            win.tab_manager
+                .active_tab()
+                .map(|t| t.url.clone())
+                .filter(|u| validate_http_url(u).is_ok())
+        });
+
+    let control = Arc::new(DownloadControl::new());
+    let telemetry = DownloadTelemetry {
+        speed_bytes_per_sec: 0,
+        active_threads: 1,
+        peers: None,
+        seeds: None,
+        is_torrent: false,
+        is_ytdlp: true,
+    };
+
+    let (download_id, view) = if win.is_incognito {
+        let entry =
+            win.create_incognito_mt_download(parsed.as_str(), &safe_name, &initial_save_path, 0);
+        let id = entry.id;
+        win.incognito_mt_controls.insert(id, Arc::clone(&control));
+        win.incognito_download_telemetry.insert(id, telemetry);
+        let view = win.to_incognito_download_view(entry);
+        (id, view)
+    } else {
+        let entry = app_state
+            .storage
+            .create_download(parsed.as_str(), &safe_name, &initial_save_path, 0)
+            .map_err(|e| format!("Failed to create download record: {e}"))?;
+        let id = entry.id;
+        app_state.mt_controls.insert(id, Arc::clone(&control));
+        app_state.download_telemetry.insert(id, telemetry);
+        let view = app_state.to_download_view(entry);
+        (id, view)
+    };
+
+    emit_event(
+        &win.chrome_webview,
+        &IpcEvent::DownloadProgress { item: view },
+    );
+
+    download_manager::spawn_yt_dlp_download(
+        window_id,
+        download_id,
+        parsed.to_string(),
+        dest_dir,
+        parsed_quality,
+        effective_referer,
         control,
         proxy.clone(),
     );
@@ -1477,6 +1623,7 @@ fn start_torrent_download(
         peers: Some(snapshot.peers),
         seeds: Some(snapshot.seeds),
         is_torrent: true,
+        is_ytdlp: false,
     };
     let save_path_str = snapshot.save_path.to_string_lossy().to_string();
     let total_i64 = snapshot.total_bytes.min(i64::MAX as u64) as i64;
@@ -1528,6 +1675,7 @@ fn apply_torrent_snapshot_to_telemetry(snap: &TorrentSnapshot) -> DownloadTeleme
         peers: Some(if terminal { 0 } else { snap.peers }),
         seeds: Some(if terminal { 0 } else { snap.seeds }),
         is_torrent: true,
+        is_ytdlp: false,
     }
 }
 
@@ -3353,6 +3501,61 @@ fn handle_ipc_command(
         | IpcCommand::AiClearProviderKey { .. }
         | IpcCommand::AiSetActiveProvider { .. }
         | IpcCommand::AiDiscoverModels { .. } => {}
+        IpcCommand::YtDlpCheckStatus => {
+            let ytdlp_path = find_yt_dlp();
+            let ffmpeg_available = find_ffmpeg().is_some();
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::YtDlpStatus {
+                    available: ytdlp_path.is_some(),
+                    ytdlp_path: ytdlp_path.map(|p| p.to_string_lossy().to_string()),
+                    ffmpeg_available,
+                },
+            );
+        }
+        IpcCommand::YtDlpProbe { url, referer } => {
+            let effective_referer = referer.or_else(|| {
+                win.tab_manager
+                    .active_tab()
+                    .map(|t| t.url.clone())
+                    .filter(|u| validate_http_url(u).is_ok())
+            });
+            spawn_yt_dlp_probe_task(window_id, proxy, url, effective_referer);
+        }
+        IpcCommand::YtDlpDownload {
+            url,
+            quality,
+            referer,
+            title,
+        } => {
+            match start_yt_dlp_download(
+                window_id,
+                win,
+                app_state,
+                proxy,
+                &url,
+                quality,
+                referer,
+                title,
+            ) {
+                Ok(()) => {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::OpenPanel {
+                            panel: "downloads".to_string(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to start yt-dlp download: {err}"),
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -3614,6 +3817,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
+                    ContentIpcMessage::FloatingDownloadRequested {
+                        page_url,
+                        video_url: _,
+                    } => {
+                        if let Some(win) = windows.get(&window_id) {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::OpenPanel {
+                                    panel: "media".to_string(),
+                                },
+                            );
+                        }
+                        if find_yt_dlp().is_some() && validate_http_url(&page_url).is_ok() {
+                            spawn_yt_dlp_probe_task(
+                                window_id,
+                                &proxy,
+                                page_url.clone(),
+                                Some(page_url),
+                            );
+                        }
+                    }
                 },
                 UserEvent::PageLoadStarted {
                     window_id,
@@ -3684,6 +3908,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     if let Some(win) = windows.get_mut(&window_id) {
                         win.tab_manager.on_navigation_requested(tab_id, url);
+                        emit_state_update(win, &app_state);
+                    }
+                }
+                UserEvent::OpenUrlInNewTab { window_id, url } => {
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        if let Err(err) = win.tab_manager.create_tab(&win.window, Some(&url)) {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Failed to open tab: {err}"),
+                                },
+                            );
+                        } else {
+                            sync_video_fullscreen_after_tab_change(win);
+                        }
                         emit_state_update(win, &app_state);
                     }
                 }
@@ -3884,6 +4123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if is_terminal {
                                 win.incognito_mt_controls.remove(&download_id);
                             }
+                            let prev_is_ytdlp = win
+                                .incognito_download_telemetry
+                                .get(&download_id)
+                                .is_some_and(|t| t.is_ytdlp);
                             win.incognito_download_telemetry.insert(
                                 download_id,
                                 DownloadTelemetry {
@@ -3896,6 +4139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     peers: None,
                                     seeds: None,
                                     is_torrent: false,
+                                    is_ytdlp: prev_is_ytdlp,
                                 },
                             );
                             if let Some(entry) = win
@@ -3927,6 +4171,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if is_terminal {
                                 app_state.mt_controls.remove(&download_id);
                             }
+                            let prev_is_ytdlp = app_state
+                                .download_telemetry
+                                .get(&download_id)
+                                .is_some_and(|t| t.is_ytdlp);
                             app_state.download_telemetry.insert(
                                 download_id,
                                 DownloadTelemetry {
@@ -3939,6 +4187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     peers: None,
                                     seeds: None,
                                     is_torrent: false,
+                                    is_ytdlp: prev_is_ytdlp,
                                 },
                             );
                             if let Ok(Some(existing)) = app_state.get_download(download_id) {
@@ -4242,6 +4491,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 models,
                                 error,
                             },
+                        );
+                    }
+                }
+                UserEvent::YtDlpProbeReady {
+                    window_id,
+                    url,
+                    result,
+                    error,
+                } => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::YtDlpProbeResult { url, result, error },
                         );
                     }
                 }

@@ -492,37 +492,9 @@ pub const CONTENT_MEDIA_HOOK_INIT_JS: &str = r#"(() => {
     });
   }
 
-  // 1. Hook window.fetch for MSE / HLS / DASH / video / audio URLs
-  if (typeof window.fetch === 'function') {
-    const origFetch = window.fetch;
-    window.fetch = function(input, init) {
-      try {
-        const rawUrl = typeof input === 'string'
-          ? input
-          : (input && typeof input.url === 'string' ? input.url : '');
-        const kind = rawUrl ? inferKindFromUrl(rawUrl, '') : null;
-        if (kind && kind !== 'image') {
-          emitMediaCandidate(rawUrl, kind, '', null, null);
-        }
-      } catch (_) {}
-      return origFetch.apply(this, arguments);
-    };
-  }
-
-  // 2. Hook XMLHttpRequest.prototype.open
-  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
-    const origOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function(method, url) {
-      try {
-        const rawUrl = typeof url === 'string' ? url : String(url || '');
-        const kind = rawUrl ? inferKindFromUrl(rawUrl, '') : null;
-        if (kind && kind !== 'image') {
-          emitMediaCandidate(rawUrl, kind, '', null, null);
-        }
-      } catch (_) {}
-      return origOpen.apply(this, arguments);
-    };
-  }
+  // Scan <video>, <audio>, <source>, and <img> tags on DOM load and mutations instead of
+  // monkey-patching window.fetch / XMLHttpRequest (which can disrupt SPA/WebApp auth & uploads).
+  // Network-level media detection is handled natively by WebView2's WebResourceRequested hook.
 
   function pickBestSrcsetUrl(srcset) {
     if (!srcset || typeof srcset !== 'string') return null;
@@ -665,15 +637,32 @@ pub const CONTENT_MEDIA_HOOK_INIT_JS: &str = r#"(() => {
     btnEl.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      let resolvedVideoUrl = null;
       if (activeVideo) {
         const src = activeVideo.currentSrc || activeVideo.src || '';
         const resolved = resolveHttpUrl(src);
         if (resolved) {
+          resolvedVideoUrl = resolved;
           seenUrls.delete(resolved);
-          emitMediaCandidate(resolved, inferKindFromUrl(resolved, '') || 'video', '', activeVideo.videoWidth || null, activeVideo.videoHeight || null);
+          emitMediaCandidate(
+            resolved,
+            inferKindFromUrl(resolved, '') || 'video',
+            '',
+            activeVideo.videoWidth || null,
+            activeVideo.videoHeight || null
+          );
         }
       }
       window.__browserRustScanMedia();
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        window.ipc.postMessage(JSON.stringify({
+          type: 'FloatingDownloadRequested',
+          payload: {
+            page_url: window.location.href || '',
+            video_url: resolvedVideoUrl
+          }
+        }));
+      }
     });
     shadow.appendChild(style);
     shadow.appendChild(btnEl);

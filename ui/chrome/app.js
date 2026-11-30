@@ -73,6 +73,16 @@
     mediaItems: [],
     activeMediaTab: "videos",
     selectedVariants: {},
+    ytdlp: {
+      checked: false,
+      available: false,
+      ytdlpPath: null,
+      ffmpegAvailable: false,
+      probing: false,
+      probeUrl: "",
+      result: null,
+      error: null,
+    },
     activeDrawer: null, // null | "bookmarks" | "history" | "media" | "downloads" | "extensions" | "settings" | "ai"
     ai: {
       conversations: [],
@@ -239,6 +249,12 @@
     mediaTabVideos: document.getElementById("media-tab-videos"),
     mediaTabImages: document.getElementById("media-tab-images"),
     btnScanMedia: document.getElementById("btn-scan-media"),
+    ytdlpStatusBadge: document.getElementById("ytdlp-status-badge"),
+    ytdlpUrlInput: document.getElementById("ytdlp-url-input"),
+    ytdlpQualitySelect: document.getElementById("ytdlp-quality-select"),
+    btnYtDlpProbe: document.getElementById("btn-ytdlp-probe"),
+    btnYtDlpDownload: document.getElementById("btn-ytdlp-download"),
+    ytdlpProbeResult: document.getElementById("ytdlp-probe-result"),
     mediaVideosPane: document.getElementById("media-videos-pane"),
     mediaImagesPane: document.getElementById("media-images-pane"),
     mediaVideosList: document.getElementById("media-videos-list"),
@@ -979,8 +995,107 @@
     });
   }
 
+  function formatDurationSecs(totalSecs) {
+    if (typeof totalSecs !== "number" || !Number.isFinite(totalSecs) || totalSecs <= 0) {
+      return "";
+    }
+    const hrs = Math.floor(totalSecs / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = Math.floor(totalSecs % 60);
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    }
+    return `${mins}:${String(secs).padStart(2, "0")}`;
+  }
+
+  function renderYtDlpBox() {
+    const yt = state.ytdlp;
+    if (el.ytdlpStatusBadge) {
+      el.ytdlpStatusBadge.classList.remove("is-ready", "is-missing");
+      if (!yt.checked) {
+        el.ytdlpStatusBadge.textContent = "Đang kiểm tra yt-dlp...";
+        el.ytdlpStatusBadge.title = "";
+      } else if (yt.available) {
+        el.ytdlpStatusBadge.classList.add("is-ready");
+        el.ytdlpStatusBadge.textContent = yt.ffmpegAvailable
+          ? "yt-dlp + ffmpeg OK"
+          : "yt-dlp OK (no ffmpeg)";
+        el.ytdlpStatusBadge.title = yt.ytdlpPath || "";
+      } else {
+        el.ytdlpStatusBadge.classList.add("is-missing");
+        el.ytdlpStatusBadge.textContent = "Chưa tìm thấy yt-dlp";
+        el.ytdlpStatusBadge.title = "Cần cài yt-dlp.exe vào PATH";
+      }
+    }
+
+    if (el.btnYtDlpProbe) {
+      el.btnYtDlpProbe.disabled = yt.probing || (yt.checked && !yt.available);
+      el.btnYtDlpProbe.textContent = yt.probing ? "Đang dò..." : "Dò Video";
+    }
+    if (el.btnYtDlpDownload) {
+      el.btnYtDlpDownload.disabled = yt.checked && !yt.available;
+    }
+
+    if (!el.ytdlpProbeResult) return;
+    el.ytdlpProbeResult.classList.remove("is-error");
+    el.ytdlpProbeResult.textContent = "";
+
+    if (yt.probing) {
+      el.ytdlpProbeResult.classList.remove("hidden");
+      const msg = document.createElement("div");
+      msg.className = "ytdlp-meta";
+      msg.textContent = "Đang phân tích metadata video bằng yt-dlp...";
+      el.ytdlpProbeResult.appendChild(msg);
+      return;
+    }
+
+    if (yt.error) {
+      el.ytdlpProbeResult.classList.remove("hidden");
+      el.ytdlpProbeResult.classList.add("is-error");
+      el.ytdlpProbeResult.textContent = yt.error;
+      return;
+    }
+
+    if (yt.result) {
+      el.ytdlpProbeResult.classList.remove("hidden");
+      const titleEl = document.createElement("div");
+      titleEl.className = "ytdlp-probe-title";
+      titleEl.textContent = yt.result.title || yt.result.url || "Video";
+      titleEl.title = yt.result.title || "";
+      el.ytdlpProbeResult.appendChild(titleEl);
+
+      const metaParts = [];
+      if (yt.result.uploader) metaParts.push(yt.result.uploader);
+      const dur = formatDurationSecs(yt.result.duration_secs);
+      if (dur) metaParts.push(dur);
+      if (yt.result.extractor) metaParts.push(yt.result.extractor);
+      if (Array.isArray(yt.result.formats) && yt.result.formats.length > 0) {
+        const heights = [];
+        for (const f of yt.result.formats) {
+          if (typeof f.height === "number" && f.height > 0 && !heights.includes(f.height)) {
+            heights.push(f.height);
+            if (heights.length >= 4) break;
+          }
+        }
+        if (heights.length > 0) {
+          metaParts.push(heights.map((h) => `${h}p`).join(", "));
+        }
+      }
+
+      if (metaParts.length > 0) {
+        const metaEl = document.createElement("div");
+        metaEl.className = "ytdlp-meta";
+        metaEl.textContent = metaParts.join(" · ");
+        el.ytdlpProbeResult.appendChild(metaEl);
+      }
+    } else {
+      el.ytdlpProbeResult.classList.add("hidden");
+    }
+  }
+
   function renderMediaDrawer() {
     updateMediaBadge();
+    renderYtDlpBox();
     if (!el.mediaVideosList || !el.mediaImagesList) return;
 
     const minBytes = typeof state.min_image_bytes === "number" ? state.min_image_bytes : 4096;
@@ -1200,6 +1315,13 @@
       const badgesWrap = document.createElement("div");
       badgesWrap.className = "download-badges";
 
+      if (item.is_ytdlp) {
+        const ytdlpBadge = document.createElement("span");
+        ytdlpBadge.className = "dl-badge-ytdlp";
+        ytdlpBadge.textContent = "yt-dlp";
+        badgesWrap.appendChild(ytdlpBadge);
+      }
+
       if (item.is_torrent) {
         const torrentBadge = document.createElement("span");
         torrentBadge.className = "download-torrent-badge";
@@ -1220,6 +1342,7 @@
       }
 
       if (
+        !item.is_ytdlp &&
         (item.state === "in_progress" || item.state === "paused") &&
         typeof item.active_threads === "number" &&
         item.active_threads > 0
@@ -1280,8 +1403,9 @@
 
       if (item.state === "in_progress") {
         if (
-          item.is_torrent ||
-          (typeof item.active_threads === "number" && item.active_threads > 0)
+          !item.is_ytdlp &&
+          (item.is_torrent ||
+            (typeof item.active_threads === "number" && item.active_threads > 0))
         ) {
           const pauseBtn = document.createElement("button");
           pauseBtn.type = "button";
@@ -1953,6 +2077,16 @@
       sendCommand("GetHistory", { query, limit: 100 });
       renderHistory();
     } else if (name === "media") {
+      sendCommand("YtDlpCheckStatus");
+      if (
+        el.ytdlpUrlInput &&
+        (!el.ytdlpUrlInput.value.trim() ||
+          el.ytdlpUrlInput.dataset.autoUrl === el.ytdlpUrlInput.value) &&
+        /^https?:\/\//i.test(state.current_url || "")
+      ) {
+        el.ytdlpUrlInput.value = state.current_url;
+        el.ytdlpUrlInput.dataset.autoUrl = state.current_url;
+      }
       sendCommand("GetTabMedia");
       sendCommand("ScanTabDomMedia");
       renderMediaDrawer();
@@ -2212,6 +2346,29 @@
         renderAiSettings();
         break;
       }
+      case "YtDlpStatus":
+        state.ytdlp.checked = true;
+        state.ytdlp.available = Boolean(payload && payload.available);
+        state.ytdlp.ytdlpPath = (payload && payload.ytdlp_path) || null;
+        state.ytdlp.ffmpegAvailable = Boolean(payload && payload.ffmpeg_available);
+        renderYtDlpBox();
+        break;
+      case "YtDlpProbeResult":
+        state.ytdlp.probing = false;
+        state.ytdlp.probeUrl = (payload && payload.url) || "";
+        state.ytdlp.result = (payload && payload.result) || null;
+        state.ytdlp.error = (payload && payload.error) || null;
+        if (
+          state.ytdlp.probeUrl &&
+          el.ytdlpUrlInput &&
+          (!el.ytdlpUrlInput.value.trim() ||
+            el.ytdlpUrlInput.dataset.autoUrl === el.ytdlpUrlInput.value)
+        ) {
+          el.ytdlpUrlInput.value = state.ytdlp.probeUrl;
+          el.ytdlpUrlInput.dataset.autoUrl = state.ytdlp.probeUrl;
+        }
+        renderYtDlpBox();
+        break;
       case "FindBarState": {
         const wasOpen = Boolean(state.findBar && state.findBar.open);
         state.findBar = {
@@ -3048,6 +3205,50 @@
       el.btnScanMedia.addEventListener("click", () => {
         sendCommand("ScanTabDomMedia");
         sendCommand("GetTabMedia");
+      });
+    }
+    if (el.btnYtDlpProbe) {
+      el.btnYtDlpProbe.addEventListener("click", () => {
+        const rawUrl = el.ytdlpUrlInput ? el.ytdlpUrlInput.value.trim() : "";
+        const targetUrl =
+          rawUrl || (/^https?:\/\//i.test(state.current_url || "") ? state.current_url : "");
+        if (!/^https?:\/\//i.test(targetUrl)) {
+          showToast("Nhập URL http(s) hợp lệ để dò video.");
+          return;
+        }
+        if (el.ytdlpUrlInput && !rawUrl) {
+          el.ytdlpUrlInput.value = targetUrl;
+          el.ytdlpUrlInput.dataset.autoUrl = targetUrl;
+        }
+        state.ytdlp.probing = true;
+        state.ytdlp.error = null;
+        renderYtDlpBox();
+        sendCommand("YtDlpProbe", {
+          url: targetUrl,
+          referer: /^https?:\/\//i.test(state.current_url || "") ? state.current_url : null,
+        });
+      });
+    }
+    if (el.btnYtDlpDownload) {
+      el.btnYtDlpDownload.addEventListener("click", () => {
+        const rawUrl = el.ytdlpUrlInput ? el.ytdlpUrlInput.value.trim() : "";
+        const targetUrl =
+          rawUrl || (/^https?:\/\//i.test(state.current_url || "") ? state.current_url : "");
+        if (!/^https?:\/\//i.test(targetUrl)) {
+          showToast("Nhập URL http(s) hợp lệ để tải bằng yt-dlp.");
+          return;
+        }
+        const quality = el.ytdlpQualitySelect ? el.ytdlpQualitySelect.value : "best";
+        const probedTitle =
+          state.ytdlp.result && state.ytdlp.result.url === targetUrl
+            ? state.ytdlp.result.title || null
+            : null;
+        sendCommand("YtDlpDownload", {
+          url: targetUrl,
+          quality,
+          referer: /^https?:\/\//i.test(state.current_url || "") ? state.current_url : null,
+          title: probedTitle,
+        });
       });
     }
     if (el.btnDownloadAllImages) {
