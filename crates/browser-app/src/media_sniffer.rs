@@ -873,6 +873,7 @@ mod tests {
             filename: "video_1080p.mp4.bat".to_string(),
             referer: String::new(),
             variants: Vec::new(),
+            audio_url: None,
         };
         let normalized = normalize_media_item(evil, "https://example.com/").expect("valid");
         assert!(normalized.filename.ends_with(".mp4"));

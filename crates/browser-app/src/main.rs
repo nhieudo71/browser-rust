@@ -116,6 +116,7 @@ struct AppState {
     ai_manager: ai_manager::AiManager,
     active_ai_provider: String,
     active_ai_model: String,
+    restore_session_on_startup: bool,
 }
 
 impl AppState {
@@ -182,6 +183,7 @@ impl AppState {
             ai_manager: ai_manager::AiManager::new().expect("failed to initialize AiManager"),
             active_ai_provider,
             active_ai_model,
+            restore_session_on_startup: settings.restore_session_on_startup,
         }
     }
 
@@ -342,6 +344,24 @@ impl AppState {
         self.storage.set_translate_target_lang(trimmed)?;
         self.translate_target_lang = trimmed.to_string();
         Ok(())
+    }
+
+    fn set_restore_session_on_startup(&mut self, enabled: bool) -> Result<(), StorageError> {
+        self.storage.set_restore_session_on_startup(enabled)?;
+        self.restore_session_on_startup = enabled;
+        Ok(())
+    }
+
+    fn save_session_tabs(&self, tabs: &[storage::SessionTab]) -> Result<(), StorageError> {
+        self.storage.save_session_tabs(tabs)
+    }
+
+    fn load_session_tabs(&self) -> Result<Vec<storage::SessionTab>, StorageError> {
+        self.storage.load_session_tabs()
+    }
+
+    fn clear_session_tabs(&self) -> Result<(), StorageError> {
+        self.storage.clear_session_tabs()
     }
 
     fn next_translate_request_id(&mut self, tab_id: u64) -> String {
@@ -1048,6 +1068,7 @@ fn spawn_browser_window(
     adblock_engine: &Arc<AdblockEngine>,
     windows: &mut HashMap<WindowId, BrowserWindowState>,
     is_incognito: bool,
+    initial_tabs: &[storage::SessionTab],
     default_unlock_copy: bool,
 ) -> Result<WindowId, Box<dyn std::error::Error>> {
     let title = if is_incognito {
@@ -1080,6 +1101,7 @@ fn spawn_browser_window(
         Arc::clone(adblock_engine),
         is_incognito,
         Some(DEFAULT_NEW_TAB_URL),
+        initial_tabs,
         default_unlock_copy,
     )?;
 
@@ -1170,6 +1192,16 @@ fn emit_event(chrome_webview: &WebView, event: &IpcEvent) {
     }
 }
 
+fn persist_window_session(win: &BrowserWindowState, app_state: &AppState) {
+    if win.is_incognito || !app_state.restore_session_on_startup {
+        return;
+    }
+    let snapshot = win.tab_manager.export_session_tabs();
+    if let Err(err) = app_state.save_session_tabs(&snapshot) {
+        eprintln!("Warning: failed to persist session tabs: {err}");
+    }
+}
+
 fn emit_state_update(win: &BrowserWindowState, app_state: &AppState) {
     let active = win.tab_manager.active_tab();
     let current_url = active.map(|t| t.url.clone()).unwrap_or_default();
@@ -1201,6 +1233,7 @@ fn emit_state_update(win: &BrowserWindowState, app_state: &AppState) {
         translate_target_lang: app_state.translate_target_lang.clone(),
         active_ai_provider: app_state.active_ai_provider.clone(),
         active_ai_model: app_state.active_ai_model.clone(),
+        restore_session_on_startup: app_state.restore_session_on_startup,
     };
     emit_event(&win.chrome_webview, &IpcEvent::StateUpdate(payload));
 }
@@ -1960,6 +1993,7 @@ fn handle_shortcut_action(
             adblock_engine,
             windows,
             true,
+            &[],
             app_state.unlock_copy_default,
         ) {
             if let Some(win) = windows.get(&window_id) {
@@ -1979,6 +2013,24 @@ fn handle_shortcut_action(
     let Some(win) = windows.get_mut(&window_id) else {
         return;
     };
+
+    let tab_session_dirty = matches!(
+        action,
+        ShortcutActionId::NewTab
+            | ShortcutActionId::CloseTab
+            | ShortcutActionId::ReopenClosedTab
+            | ShortcutActionId::NextTab
+            | ShortcutActionId::PrevTab
+            | ShortcutActionId::SelectTab1
+            | ShortcutActionId::SelectTab2
+            | ShortcutActionId::SelectTab3
+            | ShortcutActionId::SelectTab4
+            | ShortcutActionId::SelectTab5
+            | ShortcutActionId::SelectTab6
+            | ShortcutActionId::SelectTab7
+            | ShortcutActionId::SelectTab8
+            | ShortcutActionId::SelectLastTab
+    );
 
     match action {
         ShortcutActionId::NewTab => {
@@ -2200,6 +2252,9 @@ fn handle_shortcut_action(
         }
         ShortcutActionId::NewIncognitoWindow => {}
     }
+    if tab_session_dirty {
+        persist_window_session(win, app_state);
+    }
 }
 
 fn handle_ipc_command(
@@ -2219,6 +2274,7 @@ fn handle_ipc_command(
                 adblock_engine,
                 windows,
                 true,
+                &[],
                 app_state.unlock_copy_default,
             ) {
                 if let Some(win) = windows.get(&window_id) {
@@ -2410,6 +2466,28 @@ fn handle_ipc_command(
                         },
                     );
                 }
+            }
+            broadcast_state_updates(windows, app_state);
+            return;
+        }
+        IpcCommand::SetRestoreSessionOnStartup { enabled } => {
+            if let Err(err) = app_state.set_restore_session_on_startup(enabled) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to save session restore setting: {err}"),
+                        },
+                    );
+                }
+            } else if enabled {
+                if let Some(active_win) = windows.get(&window_id).filter(|w| !w.is_incognito) {
+                    persist_window_session(active_win, app_state);
+                } else if let Some(non_incog) = windows.values().find(|w| !w.is_incognito) {
+                    persist_window_session(non_incog, app_state);
+                }
+            } else if let Err(err) = app_state.clear_session_tabs() {
+                eprintln!("Warning: failed to clear saved session tabs: {err}");
             }
             broadcast_state_updates(windows, app_state);
             return;
@@ -2614,12 +2692,14 @@ fn handle_ipc_command(
                 );
             } else {
                 sync_video_fullscreen_after_tab_change(win);
+                persist_window_session(win, app_state);
             }
             emit_state_update(win, app_state);
         }
         IpcCommand::SwitchTab { tab_id } => {
             if win.tab_manager.switch_tab(tab_id) {
                 sync_video_fullscreen_after_tab_change(win);
+                persist_window_session(win, app_state);
             }
             emit_state_update(win, app_state);
             let (active_id, items) = win.tab_manager.active_tab_media();
@@ -2641,6 +2721,7 @@ fn handle_ipc_command(
                 );
             } else {
                 sync_video_fullscreen_after_tab_change(win);
+                persist_window_session(win, app_state);
             }
             emit_state_update(win, app_state);
         }
@@ -2677,6 +2758,8 @@ fn handle_ipc_command(
                         message: format!("Navigation error: {err}"),
                     },
                 );
+            } else {
+                persist_window_session(win, app_state);
             }
             emit_state_update(win, app_state);
         }
@@ -2792,7 +2875,9 @@ fn handle_ipc_command(
             close_find_bar(win);
         }
         IpcCommand::PinTab { tab_id } => {
-            win.tab_manager.toggle_pin_tab(tab_id);
+            if win.tab_manager.toggle_pin_tab(tab_id) {
+                persist_window_session(win, app_state);
+            }
             emit_state_update(win, app_state);
         }
         IpcCommand::MuteTab { tab_id } => {
@@ -3672,6 +3757,7 @@ fn handle_ipc_command(
         | IpcCommand::SetUnlockCopyDefault { .. }
         | IpcCommand::SetFloatingVideoButton { .. }
         | IpcCommand::SetTranslateTargetLang { .. }
+        | IpcCommand::SetRestoreSessionOnStartup { .. }
         | IpcCommand::ShortcutAction { .. }
         | IpcCommand::ReopenClosedTab
         | IpcCommand::NewIncognitoWindow
@@ -3752,6 +3838,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app_state = AppState::new(storage, &adblock_engine);
     app_state.filters_rule_count = loaded_rule_count;
 
+    let initial_session_tabs = if app_state.restore_session_on_startup {
+        app_state.load_session_tabs().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let mut windows: HashMap<WindowId, BrowserWindowState> = HashMap::new();
     spawn_browser_window(
         &event_loop,
@@ -3759,6 +3851,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &adblock_engine,
         &mut windows,
         false,
+        &initial_session_tabs,
         app_state.unlock_copy_default,
     )?;
 
@@ -3771,6 +3864,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => match event {
                 WindowEvent::CloseRequested => {
                     if let Some(removed_win) = windows.remove(&window_id) {
+                        persist_window_session(&removed_win, &app_state);
                         for (_, ctrl) in removed_win.incognito_mt_controls {
                             ctrl.cancel();
                         }
@@ -4087,6 +4181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             emit_event(&win.chrome_webview, &IpcEvent::HistoryData { entries });
                         }
+                        persist_window_session(win, &app_state);
                         emit_state_update(win, &app_state);
                     }
                 }
@@ -4097,6 +4192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     if let Some(win) = windows.get_mut(&window_id) {
                         win.tab_manager.on_title_changed(tab_id, title);
+                        persist_window_session(win, &app_state);
                         emit_state_update(win, &app_state);
                     }
                 }
@@ -4126,24 +4222,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             can_go_back,
                             can_go_forward,
                         );
-                        if url_changed && !is_new_document {
-                            let title = win
-                                .tab_manager
-                                .tab(tab_id)
-                                .map(|t| t.title.clone())
-                                .unwrap_or_else(|| url.clone());
-                            if let Err(err) =
-                                app_state.record_visit_for_window(win.is_incognito, &url, &title)
-                            {
-                                eprintln!(
-                                    "Warning: failed to record SPA history visit for {url}: {err}"
-                                );
-                            } else if !win.is_incognito
-                                && win.tab_manager.drawer_open()
-                                && let Ok(entries) = app_state.current_history_snapshot()
-                            {
-                                emit_event(&win.chrome_webview, &IpcEvent::HistoryData { entries });
+                        if url_changed {
+                            if !is_new_document {
+                                let title = win
+                                    .tab_manager
+                                    .tab(tab_id)
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_else(|| url.clone());
+                                if let Err(err) =
+                                    app_state.record_visit_for_window(win.is_incognito, &url, &title)
+                                {
+                                    eprintln!(
+                                        "Warning: failed to record SPA history visit for {url}: {err}"
+                                    );
+                                } else if !win.is_incognito
+                                    && win.tab_manager.drawer_open()
+                                    && let Ok(entries) = app_state.current_history_snapshot()
+                                {
+                                    emit_event(
+                                        &win.chrome_webview,
+                                        &IpcEvent::HistoryData { entries },
+                                    );
+                                }
                             }
+                            persist_window_session(win, &app_state);
                         }
                         emit_state_update(win, &app_state);
                     }
@@ -4171,6 +4273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         } else {
                             sync_video_fullscreen_after_tab_change(win);
+                            persist_window_session(win, &app_state);
                         }
                         emit_state_update(win, &app_state);
                     }
@@ -5533,6 +5636,61 @@ mod tests {
             .expect("claude");
         assert!(claude.has_key);
         assert_eq!(claude.masked_key, "sk-ant-••••9876");
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn session_restore_app_state_and_toggle_persistence() {
+        let mut db_path = std::env::temp_dir();
+        db_path.push(format!(
+            "browser_rust_session_restore_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        {
+            let storage = Storage::open(&db_path).expect("open db");
+            let engine = AdblockEngine::new();
+            let mut state = AppState::new(storage, &engine);
+            assert!(state.restore_session_on_startup);
+
+            let tabs = vec![
+                storage::SessionTab {
+                    url: "https://example.com/one".to_string(),
+                    title: "One".to_string(),
+                    pinned: true,
+                    is_active: false,
+                },
+                storage::SessionTab {
+                    url: "https://rust-lang.org".to_string(),
+                    title: "Rust".to_string(),
+                    pinned: false,
+                    is_active: true,
+                },
+            ];
+            state.save_session_tabs(&tabs).unwrap();
+            assert_eq!(state.load_session_tabs().unwrap().len(), 2);
+
+            state.set_restore_session_on_startup(false).unwrap();
+            assert!(!state.restore_session_on_startup);
+            state.clear_session_tabs().unwrap();
+            assert!(state.load_session_tabs().unwrap().is_empty());
+
+            state.set_restore_session_on_startup(true).unwrap();
+            state.save_session_tabs(&tabs).unwrap();
+        }
+
+        let reopened = Storage::open(&db_path).expect("reopen db");
+        let engine = AdblockEngine::new();
+        let state = AppState::new(reopened, &engine);
+        assert!(state.restore_session_on_startup);
+        let restored = state.load_session_tabs().unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].url, "https://example.com/one");
+        assert!(restored[0].pinned);
+        assert_eq!(restored[1].url, "https://rust-lang.org");
+        assert!(restored[1].is_active);
 
         let _ = std::fs::remove_file(db_path);
     }

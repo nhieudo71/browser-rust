@@ -253,6 +253,9 @@ pub enum IpcCommand {
         #[serde(default)]
         title: Option<String>,
     },
+    SetRestoreSessionOnStartup {
+        enabled: bool,
+    },
 }
 
 /// Restricted messages sent from Content WebViews to the Rust core.
@@ -349,6 +352,12 @@ pub struct BrowserStatePayload {
     pub translate_target_lang: String,
     pub active_ai_provider: String,
     pub active_ai_model: String,
+    #[serde(default = "default_true")]
+    pub restore_session_on_startup: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Events pushed from the Rust core to the Top Chrome UI.
@@ -639,6 +648,10 @@ mod tests {
                     lang: "ja".to_string(),
                 },
             ),
+            (
+                r#"{"type":"SetRestoreSessionOnStartup","payload":{"enabled":false}}"#,
+                IpcCommand::SetRestoreSessionOnStartup { enabled: false },
+            ),
             (r#"{"type":"TranslatePage"}"#, IpcCommand::TranslatePage),
             (
                 r#"{"type":"RestoreOriginalPage"}"#,
@@ -735,6 +748,7 @@ mod tests {
             translate_target_lang: "vi".to_string(),
             active_ai_provider: "gemini".to_string(),
             active_ai_model: "gemini-2.5-flash".to_string(),
+            restore_session_on_startup: true,
         });
 
         let bookmarks_event = IpcEvent::BookmarksData {
@@ -924,7 +938,7 @@ mod tests {
             find_raw
         );
 
-        let ext_get_raw = r#"{"type":"ExtensionStorageGet","payload":{"request_id":"req_1","extension_id":"mv3_abc","keys":["theme"]}}"#;
+        let ext_get_raw = r#"{"type":"ExtensionStorageGet","payload":{"request_id":"req_1","extension_id":"mv3_abc","auth_token":"tok_1","keys":["theme"]}}"#;
         let ext_get_parsed: ContentIpcMessage =
             serde_json::from_str(ext_get_raw).expect("parse ExtensionStorageGet");
         assert_eq!(
@@ -932,6 +946,7 @@ mod tests {
             ContentIpcMessage::ExtensionStorageGet {
                 request_id: "req_1".to_string(),
                 extension_id: "mv3_abc".to_string(),
+                auth_token: "tok_1".to_string(),
                 keys: Some(vec!["theme".to_string()]),
             }
         );
@@ -940,7 +955,7 @@ mod tests {
             ext_get_raw
         );
 
-        let ext_set_raw = r#"{"type":"ExtensionStorageSet","payload":{"request_id":"req_2","extension_id":"mv3_abc","items":{"count":1}}}"#;
+        let ext_set_raw = r#"{"type":"ExtensionStorageSet","payload":{"request_id":"req_2","extension_id":"mv3_abc","auth_token":"tok_1","items":{"count":1}}}"#;
         let ext_set_parsed: ContentIpcMessage =
             serde_json::from_str(ext_set_raw).expect("parse ExtensionStorageSet");
         assert_eq!(
@@ -948,6 +963,7 @@ mod tests {
             ContentIpcMessage::ExtensionStorageSet {
                 request_id: "req_2".to_string(),
                 extension_id: "mv3_abc".to_string(),
+                auth_token: "tok_1".to_string(),
                 items: serde_json::json!({ "count": 1 }),
             }
         );
@@ -956,12 +972,13 @@ mod tests {
             ext_set_raw
         );
 
-        let tr_sel_raw = r#"{"type":"TranslateSelectionRequest","payload":{"text":"Hello","rect_x":12.5,"rect_y":48.0}}"#;
+        let tr_sel_raw = r#"{"type":"TranslateSelectionRequest","payload":{"request_id":"tr_sel_1","text":"Hello","rect_x":12.5,"rect_y":48.0}}"#;
         let tr_sel_parsed: ContentIpcMessage =
             serde_json::from_str(tr_sel_raw).expect("parse TranslateSelectionRequest");
         assert_eq!(
             tr_sel_parsed,
             ContentIpcMessage::TranslateSelectionRequest {
+                request_id: "tr_sel_1".to_string(),
                 text: "Hello".to_string(),
                 rect_x: 12.5,
                 rect_y: 48.0,
@@ -1113,6 +1130,7 @@ mod tests {
             r#"{"type":"SetUnlockCopyDefault","payload":{"enabled":true}}"#,
             r#"{"type":"SetFloatingVideoButton","payload":{"enabled":false}}"#,
             r#"{"type":"SetTranslateTargetLang","payload":{"lang":"vi"}}"#,
+            r#"{"type":"SetRestoreSessionOnStartup","payload":{"enabled":false}}"#,
             r#"{"type":"DownloadMedia","payload":{"url":"https://example.com/a.mp4"}}"#,
             r#"{"type":"DownloadAllImages","payload":{"items":[]}}"#,
             r#"{"type":"StartTorrent","payload":{"source":"magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"}}"#,

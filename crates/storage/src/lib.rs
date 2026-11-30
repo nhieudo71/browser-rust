@@ -17,9 +17,10 @@ pub use models::{
     Bookmark, BrowserSettings, DEFAULT_AI_PROVIDER, DEFAULT_DOWNLOAD_THREADS,
     DEFAULT_MIN_IMAGE_BYTES, DEFAULT_TRANSLATE_TARGET_LANG, DownloadEntry, DownloadState,
     ExtensionKind, ExtensionRecord, HistoryEntry, MAX_DOWNLOAD_THREADS, MAX_MIN_IMAGE_BYTES,
-    MIN_DOWNLOAD_THREADS, SUPPORTED_AI_PROVIDERS, SUPPORTED_TRANSLATE_LANGS, SearchEngineId,
-    clamp_download_threads, clamp_min_image_bytes, default_ai_provider_base_url,
-    is_supported_ai_provider, is_supported_translate_lang, mask_secret_key,
+    MAX_SESSION_TABS, MIN_DOWNLOAD_THREADS, SUPPORTED_AI_PROVIDERS, SUPPORTED_TRANSLATE_LANGS,
+    SearchEngineId, SessionTab, clamp_download_threads, clamp_min_image_bytes,
+    default_ai_provider_base_url, is_supported_ai_provider, is_supported_translate_lang,
+    mask_secret_key,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -72,6 +73,7 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('unlock_copy_default', 'fals
 INSERT OR IGNORE INTO settings (key, value) VALUES ('floating_video_button', 'true');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('translate_target_lang', 'vi');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('active_ai_provider', 'gemini');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('restore_session_on_startup', 'true');
 
 CREATE TABLE IF NOT EXISTS extensions (
     id           TEXT PRIMARY KEY,
@@ -128,6 +130,14 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 
 CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation_id
     ON ai_messages (conversation_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS session_tabs (
+    position  INTEGER PRIMARY KEY,
+    url       TEXT NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    pinned    INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 /// Errors returned by the `storage` crate.
@@ -487,7 +497,8 @@ impl Storage {
                 'unlock_copy_default',
                 'floating_video_button',
                 'translate_target_lang',
-                'active_ai_provider'
+                'active_ai_provider',
+                'restore_session_on_startup'
             )",
         )?;
         let mut settings = BrowserSettings::default();
@@ -554,6 +565,9 @@ impl Storage {
                         return Err(StorageError::InvalidSetting { key, value });
                     }
                 }
+                "restore_session_on_startup" => {
+                    settings.restore_session_on_startup = parse_bool_setting(&key, &value)?;
+                }
                 _ => {}
             }
         }
@@ -611,6 +625,78 @@ impl Storage {
     pub fn set_active_ai_provider(&self, provider: &str) -> Result<(), StorageError> {
         let normalized = normalize_ai_provider(provider)?;
         self.upsert_setting("active_ai_provider", &normalized)
+    }
+
+    /// Persists whether the browser restores tabs from the previous session on startup.
+    pub fn set_restore_session_on_startup(&self, enabled: bool) -> Result<(), StorageError> {
+        let value = if enabled { "true" } else { "false" };
+        self.upsert_setting("restore_session_on_startup", value)
+    }
+
+    /// Replaces all saved session tabs atomically, capped at `MAX_SESSION_TABS`.
+    pub fn save_session_tabs(&self, tabs: &[SessionTab]) -> Result<(), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+
+        let mut saw_active = false;
+        let mut position = 0i64;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO session_tabs (position, url, title, pinned, is_active)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for tab in tabs {
+                if (position as usize) >= MAX_SESSION_TABS {
+                    break;
+                }
+                let url = tab.url.trim();
+                if url.is_empty() {
+                    continue;
+                }
+                let is_active = if tab.is_active && !saw_active {
+                    saw_active = true;
+                    1i64
+                } else {
+                    0i64
+                };
+                let pinned = if tab.pinned { 1i64 } else { 0i64 };
+                stmt.execute(params![position, url, tab.title.trim(), pinned, is_active])?;
+                position += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads saved session tabs ordered by `position` ascending.
+    pub fn load_session_tabs(&self) -> Result<Vec<SessionTab>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT url, title, pinned, is_active
+             FROM session_tabs
+             ORDER BY position ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![MAX_SESSION_TABS as i64], |row| {
+            let pinned_int: i64 = row.get(2)?;
+            let active_int: i64 = row.get(3)?;
+            Ok(SessionTab {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                pinned: pinned_int != 0,
+                is_active: active_int != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Clears all persisted session tabs.
+    pub fn clear_session_tabs(&self) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM session_tabs", [])?;
+        Ok(())
     }
 
     /// Persists filter list metadata (`filters_last_updated` and `filters_rule_count`).
@@ -1365,6 +1451,7 @@ mod tests {
                 floating_video_button: true,
                 translate_target_lang: "vi".to_string(),
                 active_ai_provider: "gemini".to_string(),
+                restore_session_on_startup: true,
             }
         );
 
@@ -1393,6 +1480,7 @@ mod tests {
                 floating_video_button: false,
                 translate_target_lang: "ja".to_string(),
                 active_ai_provider: "claude".to_string(),
+                restore_session_on_startup: true,
             }
         );
     }
@@ -1823,5 +1911,78 @@ mod tests {
         assert_eq!(remaining_convs.len(), 1);
         assert_eq!(remaining_convs[0].id, c2.id);
         assert_eq!(storage.list_ai_messages(c2.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restore_session_on_startup_setting_default_and_toggle() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        assert!(storage.get_settings().unwrap().restore_session_on_startup);
+
+        storage.set_restore_session_on_startup(false).unwrap();
+        assert!(!storage.get_settings().unwrap().restore_session_on_startup);
+
+        storage.set_restore_session_on_startup(true).unwrap();
+        assert!(storage.get_settings().unwrap().restore_session_on_startup);
+    }
+
+    #[test]
+    fn session_tabs_save_load_clear_and_cap_roundtrip() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        assert!(storage.load_session_tabs().unwrap().is_empty());
+
+        let tabs = vec![
+            SessionTab {
+                url: "https://example.com".to_string(),
+                title: "Example".to_string(),
+                pinned: true,
+                is_active: false,
+            },
+            SessionTab {
+                url: "   ".to_string(),
+                title: "Blank ignored".to_string(),
+                pinned: false,
+                is_active: false,
+            },
+            SessionTab {
+                url: "https://rust-lang.org".to_string(),
+                title: "Rust".to_string(),
+                pinned: false,
+                is_active: true,
+            },
+            SessionTab {
+                url: "https://crates.io".to_string(),
+                title: "Crates".to_string(),
+                pinned: false,
+                is_active: true,
+            },
+        ];
+        storage.save_session_tabs(&tabs).unwrap();
+
+        let loaded = storage.load_session_tabs().unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].url, "https://example.com");
+        assert!(loaded[0].pinned);
+        assert!(!loaded[0].is_active);
+        assert_eq!(loaded[1].url, "https://rust-lang.org");
+        assert!(loaded[1].is_active);
+        assert_eq!(loaded[2].url, "https://crates.io");
+        assert!(!loaded[2].is_active);
+
+        let many: Vec<SessionTab> = (0..(MAX_SESSION_TABS + 10))
+            .map(|i| SessionTab {
+                url: format!("https://example.com/{i}"),
+                title: format!("Tab {i}"),
+                pinned: i == 0,
+                is_active: i == 1,
+            })
+            .collect();
+        storage.save_session_tabs(&many).unwrap();
+        let capped = storage.load_session_tabs().unwrap();
+        assert_eq!(capped.len(), MAX_SESSION_TABS);
+        assert_eq!(capped[0].url, "https://example.com/0");
+        assert_eq!(capped[MAX_SESSION_TABS - 1].url, format!("https://example.com/{}", MAX_SESSION_TABS - 1));
+
+        storage.clear_session_tabs().unwrap();
+        assert!(storage.load_session_tabs().unwrap().is_empty());
     }
 }

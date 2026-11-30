@@ -21,6 +21,18 @@ pub struct HistoryEntry {
     pub visited_at: i64,
 }
 
+/// Maximum number of tabs persisted for session restore on startup.
+pub const MAX_SESSION_TABS: usize = 50;
+
+/// A persisted open tab snapshot used for restoring the previous non-incognito session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionTab {
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+    pub is_active: bool,
+}
+
 /// Supported default search engines for omnibox fallback queries.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -169,6 +181,7 @@ pub struct BrowserSettings {
     pub floating_video_button: bool,
     pub translate_target_lang: String,
     pub active_ai_provider: String,
+    pub restore_session_on_startup: bool,
 }
 
 impl Default for BrowserSettings {
@@ -184,6 +197,7 @@ impl Default for BrowserSettings {
             floating_video_button: true,
             translate_target_lang: DEFAULT_TRANSLATE_TARGET_LANG.to_string(),
             active_ai_provider: DEFAULT_AI_PROVIDER.to_string(),
+            restore_session_on_startup: true,
         }
     }
 }

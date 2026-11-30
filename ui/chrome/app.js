@@ -68,6 +68,7 @@
     unlock_copy_default: false,
     floating_video_button: true,
     translate_target_lang: "vi",
+    restore_session_on_startup: true,
     active_ai_provider: "gemini",
     active_ai_model: "",
     mediaItems: [],
@@ -280,6 +281,7 @@
     settingMinImageKb: document.getElementById("setting-min-image-kb"),
     settingUnlockCopyDefault: document.getElementById("setting-unlock-copy-default"),
     settingFloatingVideoBtn: document.getElementById("setting-floating-video-btn"),
+    settingRestoreSession: document.getElementById("setting-restore-session"),
     settingTranslateLang: document.getElementById("setting-translate-lang"),
     themeToggle: document.getElementById("theme-toggle"),
     settingsFilterMeta: document.getElementById("settings-filter-meta"),
@@ -552,6 +554,9 @@
     }
     if (el.settingFloatingVideoBtn) {
       el.settingFloatingVideoBtn.checked = state.floating_video_button !== false;
+    }
+    if (el.settingRestoreSession) {
+      el.settingRestoreSession.checked = state.restore_session_on_startup !== false;
     }
     if (el.settingTranslateLang) {
       el.settingTranslateLang.value = state.translate_target_lang || "vi";
@@ -2673,6 +2678,12 @@
           renderSettings();
         }
         break;
+      case "SetRestoreSessionOnStartup":
+        if (payload && typeof payload.enabled === "boolean") {
+          state.restore_session_on_startup = payload.enabled;
+          renderSettings();
+        }
+        break;
       case "SetZoom": {
         const active = state.tabs.find((t) => t.id === state.active_tab_id);
         if (active) {
@@ -3486,6 +3497,14 @@
       el.settingFloatingVideoBtn.addEventListener("change", () => {
         sendCommand("SetFloatingVideoButton", {
           enabled: el.settingFloatingVideoBtn.checked,
+        });
+      });
+    }
+
+    if (el.settingRestoreSession) {
+      el.settingRestoreSession.addEventListener("change", () => {
+        sendCommand("SetRestoreSessionOnStartup", {
+          enabled: el.settingRestoreSession.checked,
         });
       });
     }

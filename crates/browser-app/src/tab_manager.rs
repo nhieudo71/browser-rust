@@ -8,7 +8,7 @@ use std::sync::{
 use adblock_core::AdblockEngine;
 use ai_core::DiscoveredModel;
 use downloader_core::{HlsVariant, YtDlpProbeResult};
-use storage::DownloadState;
+use storage::{DownloadState, MAX_SESSION_TABS, SessionTab};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event_loop::EventLoopProxy,
@@ -328,6 +328,15 @@ pub fn is_allowed_navigation_url(raw: &str) -> bool {
             }
             _ => false,
         },
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` only for valid `http:` or `https:` URLs suitable for session persistence/restore.
+pub fn is_restorable_session_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
         Err(_) => false,
     }
 }
@@ -1043,7 +1052,7 @@ pub struct TabManager {
 }
 
 impl TabManager {
-    /// Initializes `TabManager` with one initial visible tab.
+    /// Initializes `TabManager` from restored `initial_tabs` or one initial visible tab.
     pub fn new(
         window: &Window,
         window_size: LogicalSize<f64>,
@@ -1051,6 +1060,7 @@ impl TabManager {
         adblock_engine: Arc<AdblockEngine>,
         is_incognito: bool,
         initial_url: Option<&str>,
+        initial_tabs: &[SessionTab],
         default_unlock_copy: bool,
     ) -> wry::Result<Self> {
         let web_context = if is_incognito {
@@ -1078,9 +1088,79 @@ impl TabManager {
             web_context,
             default_unlock_copy,
         };
-        let first_id = manager.create_tab(window, initial_url)?;
-        manager.active_tab_id = first_id;
+
+        let restorable: Vec<&SessionTab> = if is_incognito {
+            Vec::new()
+        } else {
+            initial_tabs
+                .iter()
+                .filter(|t| is_restorable_session_url(&t.url))
+                .take(MAX_SESSION_TABS)
+                .collect()
+        };
+
+        if restorable.is_empty() {
+            let first_id = manager.create_tab(window, initial_url)?;
+            manager.active_tab_id = first_id;
+            return Ok(manager);
+        }
+
+        let mut preferred_active_id = None;
+        for st in restorable {
+            let tid = manager.create_tab(window, Some(&st.url))?;
+            if let Some(tab) = manager.tabs.get_mut(&tid) {
+                let title = st.title.trim();
+                if !title.is_empty() {
+                    tab.title = title.to_string();
+                }
+                tab.is_pinned = st.pinned;
+            }
+            if st.is_active && preferred_active_id.is_none() {
+                preferred_active_id = Some(tid);
+            }
+        }
+
+        let pinned_map: HashMap<u64, bool> = manager
+            .tabs
+            .iter()
+            .map(|(&id, t)| (id, t.is_pinned))
+            .collect();
+        reorder_tabs_for_pins(&mut manager.tab_order, |id| {
+            pinned_map.get(&id).copied().unwrap_or(false)
+        });
+
+        if let Some(target_id) = preferred_active_id.or_else(|| manager.tab_order.first().copied())
+        {
+            manager.switch_tab(target_id);
+        }
+
         Ok(manager)
+    }
+
+    /// Exports non-incognito HTTP(S) open tabs in tab-bar order for session persistence.
+    pub fn export_session_tabs(&self) -> Vec<SessionTab> {
+        if self.is_incognito {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &id in &self.tab_order {
+            if out.len() >= MAX_SESSION_TABS {
+                break;
+            }
+            let Some(tab) = self.tabs.get(&id) else {
+                continue;
+            };
+            if !is_restorable_session_url(&tab.url) {
+                continue;
+            }
+            out.push(SessionTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.is_pinned,
+                is_active: id == self.active_tab_id,
+            });
+        }
+        out
     }
 
     pub fn active_tab_id(&self) -> u64 {
@@ -2365,5 +2445,20 @@ mod tests {
             "https://example.com/a",
             true
         ));
+    }
+
+    #[test]
+    fn restorable_session_url_allows_only_http_and_https_with_host() {
+        assert!(is_restorable_session_url("https://example.com/path?q=1"));
+        assert!(is_restorable_session_url("http://localhost:8080/app"));
+        assert!(is_restorable_session_url("  https://zalo.me  "));
+        assert!(!is_restorable_session_url(""));
+        assert!(!is_restorable_session_url("about:blank"));
+        assert!(!is_restorable_session_url("about:srcdoc"));
+        assert!(!is_restorable_session_url("javascript:alert(1)"));
+        assert!(!is_restorable_session_url("file:///C:/Windows/System32"));
+        assert!(!is_restorable_session_url("blob:https://example.com/1234"));
+        assert!(!is_restorable_session_url("magnet:?xt=urn:btih:abcdef"));
+        assert!(!is_restorable_session_url("https://"));
     }
 }
