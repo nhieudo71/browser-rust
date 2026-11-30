@@ -2,6 +2,48 @@ use serde::{Deserialize, Serialize};
 use storage::{Bookmark, DownloadEntry, ExtensionRecord, HistoryEntry, SearchEngineId};
 use url::Url;
 
+use crate::media_sniffer::MediaItem;
+
+/// An image download request item for batch "Download All Images".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchImageDownloadItem {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+}
+
+/// Download item pushed to Top Chrome, flattening `storage::DownloadEntry` with live v3 telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DownloadItemView {
+    #[serde(flatten)]
+    pub entry: DownloadEntry,
+    #[serde(default)]
+    pub speed_bytes_per_sec: u64,
+    #[serde(default)]
+    pub active_threads: u8,
+    #[serde(default)]
+    pub peers: Option<u32>,
+    #[serde(default)]
+    pub seeds: Option<u32>,
+    #[serde(default)]
+    pub is_torrent: bool,
+}
+
+impl DownloadItemView {
+    pub fn from_entry(entry: DownloadEntry) -> Self {
+        Self {
+            entry,
+            speed_bytes_per_sec: 0,
+            active_threads: 0,
+            peers: None,
+            seeds: None,
+            is_torrent: false,
+        }
+    }
+}
+
 /// Scope for toggling ad-blocking from the UI.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -103,10 +145,53 @@ pub enum IpcCommand {
     ToggleExtension { id: String, enabled: bool },
     RemoveExtension { id: String },
     GetExtensions,
+    GetTabMedia,
+    ScanTabDomMedia,
+    DownloadMedia {
+        url: String,
+        #[serde(default)]
+        filename: Option<String>,
+        #[serde(default)]
+        referer: Option<String>,
+        #[serde(default)]
+        is_hls: bool,
+        #[serde(default)]
+        audio_url: Option<String>,
+    },
+    DownloadAllImages {
+        items: Vec<BatchImageDownloadItem>,
+    },
+    PauseDownload {
+        id: i64,
+    },
+    ResumeDownload {
+        id: i64,
+    },
+    StartTorrent {
+        source: String,
+    },
+    ToggleUnlockCopy,
+    SetDownloadThreads {
+        threads: u8,
+    },
+    SetMinImageBytes {
+        bytes: u64,
+    },
+    SetUnlockCopyDefault {
+        enabled: bool,
+    },
+    SetFloatingVideoButton {
+        enabled: bool,
+    },
+    SetTranslateTargetLang {
+        lang: String,
+    },
+    TranslatePage,
+    RestoreOriginalPage,
 }
 
 /// Restricted messages sent from Content WebViews to the Rust core.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "payload")]
 pub enum ContentIpcMessage {
     FindResult {
@@ -123,6 +208,21 @@ pub enum ContentIpcMessage {
         extension_id: String,
         items: serde_json::Value,
     },
+    MediaDetected {
+        item: MediaItem,
+    },
+    DomMediaScanResult {
+        items: Vec<MediaItem>,
+    },
+    TranslateSelectionRequest {
+        text: String,
+        rect_x: f64,
+        rect_y: f64,
+    },
+    TranslateBatchRequest {
+        request_id: String,
+        texts: Vec<String>,
+    },
 }
 
 /// Summary of an open tab included in `StateUpdate` events.
@@ -136,6 +236,9 @@ pub struct TabSummary {
     pub zoom_factor: f64,
     pub is_pinned: bool,
     pub is_muted: bool,
+    pub media_count: usize,
+    pub unlock_copy: bool,
+    pub is_translated: bool,
 }
 
 /// Full browser UI state snapshot sent to the Top Chrome WebView.
@@ -156,6 +259,12 @@ pub struct BrowserStatePayload {
     pub is_incognito: bool,
     pub filters_last_updated: Option<String>,
     pub filters_rule_count: usize,
+    pub active_media_count: usize,
+    pub download_threads: u8,
+    pub min_image_bytes: u64,
+    pub unlock_copy_default: bool,
+    pub floating_video_button: bool,
+    pub translate_target_lang: String,
 }
 
 /// Events pushed from the Rust core to the Top Chrome UI.
@@ -174,8 +283,8 @@ pub enum IpcEvent {
         active_match: usize,
         total_matches: usize,
     },
-    DownloadsData { items: Vec<DownloadEntry> },
-    DownloadProgress { item: DownloadEntry },
+    DownloadsData { items: Vec<DownloadItemView> },
+    DownloadProgress { item: DownloadItemView },
     FilterUpdateStatus {
         updating: bool,
         rule_count: usize,
@@ -183,6 +292,10 @@ pub enum IpcEvent {
         message: Option<String>,
     },
     ExtensionsData { items: Vec<ExtensionRecord> },
+    TabMediaData {
+        tab_id: u64,
+        items: Vec<MediaItem>,
+    },
 }
 
 /// Normalizes omnibox input into a navigable URL, falling back to the configured
@@ -196,6 +309,9 @@ pub fn resolve_omnibox_input(input: &str, engine: &str) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        return trimmed.to_string();
+    }
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("about:")
     {
         if let Ok(parsed) = Url::parse(trimmed) {
@@ -371,6 +487,34 @@ mod tests {
                     path: "C:\\filters\\custom.txt".to_string(),
                 },
             ),
+            (r#"{"type":"ToggleUnlockCopy"}"#, IpcCommand::ToggleUnlockCopy),
+            (
+                r#"{"type":"SetDownloadThreads","payload":{"threads":12}}"#,
+                IpcCommand::SetDownloadThreads { threads: 12 },
+            ),
+            (
+                r#"{"type":"SetMinImageBytes","payload":{"bytes":8192}}"#,
+                IpcCommand::SetMinImageBytes { bytes: 8192 },
+            ),
+            (
+                r#"{"type":"SetUnlockCopyDefault","payload":{"enabled":true}}"#,
+                IpcCommand::SetUnlockCopyDefault { enabled: true },
+            ),
+            (
+                r#"{"type":"SetFloatingVideoButton","payload":{"enabled":false}}"#,
+                IpcCommand::SetFloatingVideoButton { enabled: false },
+            ),
+            (
+                r#"{"type":"SetTranslateTargetLang","payload":{"lang":"ja"}}"#,
+                IpcCommand::SetTranslateTargetLang {
+                    lang: "ja".to_string(),
+                },
+            ),
+            (r#"{"type":"TranslatePage"}"#, IpcCommand::TranslatePage),
+            (
+                r#"{"type":"RestoreOriginalPage"}"#,
+                IpcCommand::RestoreOriginalPage,
+            ),
         ];
 
         for (raw_json, expected) in cases {
@@ -397,6 +541,9 @@ mod tests {
                 zoom_factor: 1.25,
                 is_pinned: true,
                 is_muted: false,
+                media_count: 2,
+                unlock_copy: true,
+                is_translated: false,
             }],
             active_tab_id: 1,
             current_url: "https://example.com/".to_string(),
@@ -412,6 +559,12 @@ mod tests {
             is_incognito: true,
             filters_last_updated: Some("2026-11-29 12:00:00 UTC".to_string()),
             filters_rule_count: 75_000,
+            active_media_count: 2,
+            download_threads: 8,
+            min_image_bytes: 4096,
+            unlock_copy_default: false,
+            floating_video_button: true,
+            translate_target_lang: "vi".to_string(),
         });
 
         let bookmarks_event = IpcEvent::BookmarksData {
@@ -446,15 +599,22 @@ mod tests {
             active_match: 2,
             total_matches: 5,
         };
-        let download_item = DownloadEntry {
-            id: 1,
-            url: "https://example.com/file.zip".to_string(),
-            filename: "file.zip".to_string(),
-            save_path: "C:\\Downloads\\file.zip".to_string(),
-            total_bytes: 1024,
-            received_bytes: 512,
-            state: storage::DownloadState::InProgress,
-            started_at: "1700000200".to_string(),
+        let download_item = DownloadItemView {
+            entry: DownloadEntry {
+                id: 1,
+                url: "https://example.com/file.zip".to_string(),
+                filename: "file.zip".to_string(),
+                save_path: "C:\\Downloads\\file.zip".to_string(),
+                total_bytes: 1024,
+                received_bytes: 512,
+                state: storage::DownloadState::InProgress,
+                started_at: "1700000200".to_string(),
+            },
+            speed_bytes_per_sec: 1_500_000,
+            active_threads: 8,
+            peers: None,
+            seeds: None,
+            is_torrent: false,
         };
         let downloads_event = IpcEvent::DownloadsData {
             items: vec![download_item.clone()],
@@ -500,6 +660,22 @@ mod tests {
                 r#"{"type":"CancelDownload","payload":{"id":5}}"#,
                 IpcCommand::CancelDownload { id: 5 },
             ),
+            (
+                r#"{"type":"PauseDownload","payload":{"id":5}}"#,
+                IpcCommand::PauseDownload { id: 5 },
+            ),
+            (
+                r#"{"type":"ResumeDownload","payload":{"id":5}}"#,
+                IpcCommand::ResumeDownload { id: 5 },
+            ),
+            (
+                r#"{"type":"StartTorrent","payload":{"source":"magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"}}"#,
+                IpcCommand::StartTorrent {
+                    source: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".to_string(),
+                },
+            ),
+            (r#"{"type":"GetTabMedia"}"#, IpcCommand::GetTabMedia),
+            (r#"{"type":"ScanTabDomMedia"}"#, IpcCommand::ScanTabDomMedia),
             (r#"{"type":"ClearDownloads"}"#, IpcCommand::ClearDownloads),
         ];
         for (raw, expected) in download_cmds {
@@ -608,6 +784,29 @@ mod tests {
             ext_set_raw
         );
 
+        let tr_sel_raw = r#"{"type":"TranslateSelectionRequest","payload":{"text":"Hello","rect_x":12.5,"rect_y":48.0}}"#;
+        let tr_sel_parsed: ContentIpcMessage =
+            serde_json::from_str(tr_sel_raw).expect("parse TranslateSelectionRequest");
+        assert_eq!(
+            tr_sel_parsed,
+            ContentIpcMessage::TranslateSelectionRequest {
+                text: "Hello".to_string(),
+                rect_x: 12.5,
+                rect_y: 48.0,
+            }
+        );
+
+        let tr_batch_raw = r#"{"type":"TranslateBatchRequest","payload":{"request_id":"tr_1","texts":["Hello","World"]}}"#;
+        let tr_batch_parsed: ContentIpcMessage =
+            serde_json::from_str(tr_batch_raw).expect("parse TranslateBatchRequest");
+        assert_eq!(
+            tr_batch_parsed,
+            ContentIpcMessage::TranslateBatchRequest {
+                request_id: "tr_1".to_string(),
+                texts: vec!["Hello".to_string(), "World".to_string()],
+            }
+        );
+
         for (raw, expected) in [
             (
                 r#"{"type":"InstallExtension","payload":{"path":"C:\\ext\\demo"}}"#,
@@ -693,5 +892,68 @@ mod tests {
             resolve_omnibox_input("rust webview", "brave"),
             "https://search.brave.com/search?q=rust+webview"
         );
+        assert_eq!(
+            resolve_omnibox_input(
+                "  magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&dn=Ubuntu  ",
+                "duckduckgo"
+            ),
+            "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&dn=Ubuntu"
+        );
+        assert_eq!(
+            resolve_omnibox_input(
+                "MAGNET:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862",
+                "google"
+            ),
+            "MAGNET:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"
+        );
+    }
+
+    #[test]
+    fn download_item_view_torrent_telemetry_round_trips() {
+        let view = DownloadItemView {
+            entry: DownloadEntry {
+                id: 9,
+                url: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".to_string(),
+                filename: "Ubuntu.iso".to_string(),
+                save_path: "C:\\Downloads\\Ubuntu.iso".to_string(),
+                total_bytes: 1_000_000,
+                received_bytes: 250_000,
+                state: storage::DownloadState::InProgress,
+                started_at: "1700000300".to_string(),
+            },
+            speed_bytes_per_sec: 2_097_152,
+            active_threads: 0,
+            peers: Some(14),
+            seeds: Some(6),
+            is_torrent: true,
+        };
+        let json = serde_json::to_string(&view).expect("serialize torrent view");
+        let parsed: DownloadItemView = serde_json::from_str(&json).expect("deserialize view");
+        assert_eq!(parsed, view);
+    }
+
+    #[test]
+    fn content_ipc_message_rejects_privileged_v3_chrome_commands() {
+        let privileged_payloads = [
+            r#"{"type":"SetDownloadThreads","payload":{"threads":16}}"#,
+            r#"{"type":"SetMinImageBytes","payload":{"bytes":0}}"#,
+            r#"{"type":"SetUnlockCopyDefault","payload":{"enabled":true}}"#,
+            r#"{"type":"SetFloatingVideoButton","payload":{"enabled":false}}"#,
+            r#"{"type":"SetTranslateTargetLang","payload":{"lang":"vi"}}"#,
+            r#"{"type":"DownloadMedia","payload":{"url":"https://example.com/a.mp4"}}"#,
+            r#"{"type":"DownloadAllImages","payload":{"items":[]}}"#,
+            r#"{"type":"StartTorrent","payload":{"source":"magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"}}"#,
+            r#"{"type":"PauseDownload","payload":{"id":1}}"#,
+            r#"{"type":"ResumeDownload","payload":{"id":1}}"#,
+            r#"{"type":"OpenDownloadFile","payload":{"id":1}}"#,
+            r#"{"type":"ClearHistory"}"#,
+            r#"{"type":"Navigate","payload":{"input":"https://example.com"}}"#,
+        ];
+        for raw in privileged_payloads {
+            assert!(
+                serde_json::from_str::<ContentIpcMessage>(raw).is_err(),
+                "ContentIpcMessage must reject privileged command: {raw}"
+            );
+        }
     }
 }

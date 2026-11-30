@@ -11,8 +11,11 @@ use rusqlite::{Connection, Row, params};
 use thiserror::Error;
 
 pub use models::{
-    Bookmark, BrowserSettings, DownloadEntry, DownloadState, ExtensionKind, ExtensionRecord,
-    HistoryEntry, SearchEngineId,
+    Bookmark, BrowserSettings, DEFAULT_DOWNLOAD_THREADS, DEFAULT_MIN_IMAGE_BYTES,
+    DEFAULT_TRANSLATE_TARGET_LANG, DownloadEntry, DownloadState, ExtensionKind, ExtensionRecord,
+    HistoryEntry, MAX_DOWNLOAD_THREADS, MAX_MIN_IMAGE_BYTES, MIN_DOWNLOAD_THREADS,
+    SUPPORTED_TRANSLATE_LANGS, SearchEngineId, clamp_download_threads, clamp_min_image_bytes,
+    is_supported_translate_lang,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -59,6 +62,11 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('adblock_enabled', 'true');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('default_search_engine', 'duckduckgo');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('filters_last_updated', '');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('filters_rule_count', '0');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('download_threads', '8');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('min_image_bytes', '4096');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('unlock_copy_default', 'false');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('floating_video_button', 'true');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('translate_target_lang', 'vi');
 
 CREATE TABLE IF NOT EXISTS extensions (
     id           TEXT PRIMARY KEY,
@@ -358,6 +366,25 @@ impl Storage {
         Ok(entry)
     }
 
+    /// Updates `filename` and `save_path` for an existing download record (e.g. after HLS remux).
+    pub fn update_download_path(
+        &self,
+        id: i64,
+        filename: &str,
+        save_path: &str,
+    ) -> Result<DownloadEntry, StorageError> {
+        let conn = self.lock_conn()?;
+        let entry = conn.query_row(
+            "UPDATE downloads
+             SET filename = ?2, save_path = ?3
+             WHERE id = ?1
+             RETURNING id, url, filename, save_path, total_bytes, received_bytes, state, started_at",
+            params![id, filename, save_path],
+            Self::map_download_entry,
+        )?;
+        Ok(entry)
+    }
+
     /// Lists download entries ordered newest first up to `limit`.
     pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>, StorageError> {
         if limit == 0 {
@@ -390,12 +417,15 @@ impl Storage {
         }
     }
 
-    /// Deletes all finished/interrupted/cancelled download records, keeping active ones.
+    /// Deletes all finished/interrupted/cancelled download records, keeping active and paused ones.
     pub fn clear_downloads(&self) -> Result<(), StorageError> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "DELETE FROM downloads WHERE state != ?1",
-            params![DownloadState::InProgress.as_str()],
+            "DELETE FROM downloads WHERE state NOT IN (?1, ?2)",
+            params![
+                DownloadState::InProgress.as_str(),
+                DownloadState::Paused.as_str()
+            ],
         )?;
         Ok(())
     }
@@ -408,7 +438,12 @@ impl Storage {
                 'adblock_enabled',
                 'default_search_engine',
                 'filters_last_updated',
-                'filters_rule_count'
+                'filters_rule_count',
+                'download_threads',
+                'min_image_bytes',
+                'unlock_copy_default',
+                'floating_video_button',
+                'translate_target_lang'
             )",
         )?;
         let mut settings = BrowserSettings::default();
@@ -418,11 +453,7 @@ impl Storage {
             let value: String = row.get(1)?;
             match key.as_str() {
                 "adblock_enabled" => {
-                    settings.adblock_enabled = match value.as_str() {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(StorageError::InvalidSetting { key, value }),
-                    };
+                    settings.adblock_enabled = parse_bool_setting(&key, &value)?;
                 }
                 "default_search_engine" => {
                     settings.default_search_engine = SearchEngineId::from_str(&value)
@@ -442,6 +473,35 @@ impl Storage {
                         .parse::<usize>()
                         .map_err(|_| StorageError::InvalidSetting { key, value })?;
                 }
+                "download_threads" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| StorageError::InvalidSetting { key, value })?;
+                    let clamped_u8 = parsed.min(u8::MAX as u64) as u8;
+                    settings.download_threads = clamp_download_threads(clamped_u8);
+                }
+                "min_image_bytes" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| StorageError::InvalidSetting { key, value })?;
+                    settings.min_image_bytes = clamp_min_image_bytes(parsed);
+                }
+                "unlock_copy_default" => {
+                    settings.unlock_copy_default = parse_bool_setting(&key, &value)?;
+                }
+                "floating_video_button" => {
+                    settings.floating_video_button = parse_bool_setting(&key, &value)?;
+                }
+                "translate_target_lang" => {
+                    let trimmed = value.trim();
+                    if is_supported_translate_lang(trimmed) {
+                        settings.translate_target_lang = trimmed.to_string();
+                    } else {
+                        return Err(StorageError::InvalidSetting { key, value });
+                    }
+                }
                 _ => {}
             }
         }
@@ -457,6 +517,42 @@ impl Storage {
     /// Persists the default search engine.
     pub fn set_default_search_engine(&self, engine: SearchEngineId) -> Result<(), StorageError> {
         self.upsert_setting("default_search_engine", engine.as_str())
+    }
+
+    /// Persists the default multi-thread download concurrency, clamped to `1..=16`.
+    pub fn set_download_threads(&self, threads: u8) -> Result<(), StorageError> {
+        let clamped = clamp_download_threads(threads);
+        self.upsert_setting("download_threads", &clamped.to_string())
+    }
+
+    /// Persists the minimum image size filter in bytes, clamped to `0..=10_485_760`.
+    pub fn set_min_image_bytes(&self, bytes: u64) -> Result<(), StorageError> {
+        let clamped = clamp_min_image_bytes(bytes);
+        self.upsert_setting("min_image_bytes", &clamped.to_string())
+    }
+
+    /// Persists whether new tabs enable Unlock Copy by default.
+    pub fn set_unlock_copy_default(&self, enabled: bool) -> Result<(), StorageError> {
+        let value = if enabled { "true" } else { "false" };
+        self.upsert_setting("unlock_copy_default", value)
+    }
+
+    /// Persists whether hovering `<video>` shows the Floating Video Download Button.
+    pub fn set_floating_video_button(&self, enabled: bool) -> Result<(), StorageError> {
+        let value = if enabled { "true" } else { "false" };
+        self.upsert_setting("floating_video_button", value)
+    }
+
+    /// Persists the target language for native context-menu translation after allowlist validation.
+    pub fn set_translate_target_lang(&self, lang: &str) -> Result<(), StorageError> {
+        let trimmed = lang.trim();
+        if !is_supported_translate_lang(trimmed) {
+            return Err(StorageError::InvalidSetting {
+                key: "translate_target_lang".to_string(),
+                value: lang.to_string(),
+            });
+        }
+        self.upsert_setting("translate_target_lang", trimmed)
     }
 
     /// Persists filter list metadata (`filters_last_updated` and `filters_rule_count`).
@@ -630,6 +726,17 @@ impl Storage {
     }
 }
 
+fn parse_bool_setting(key: &str, value: &str) -> Result<bool, StorageError> {
+    match value.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(StorageError::InvalidSetting {
+            key: key.to_string(),
+            value: value.to_string(),
+        }),
+    }
+}
+
 fn escape_like_pattern(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -798,6 +905,11 @@ mod tests {
                 default_search_engine: SearchEngineId::DuckDuckGo,
                 filters_last_updated: None,
                 filters_rule_count: 0,
+                download_threads: 8,
+                min_image_bytes: 4096,
+                unlock_copy_default: false,
+                floating_video_button: true,
+                translate_target_lang: "vi".to_string(),
             }
         );
 
@@ -805,6 +917,11 @@ mod tests {
         storage
             .set_default_search_engine(SearchEngineId::Brave)
             .unwrap();
+        storage.set_download_threads(12).unwrap();
+        storage.set_min_image_bytes(32_768).unwrap();
+        storage.set_unlock_copy_default(true).unwrap();
+        storage.set_floating_video_button(false).unwrap();
+        storage.set_translate_target_lang("ja").unwrap();
 
         let updated = storage.get_settings().unwrap();
         assert_eq!(
@@ -814,7 +931,77 @@ mod tests {
                 default_search_engine: SearchEngineId::Brave,
                 filters_last_updated: None,
                 filters_rule_count: 0,
+                download_threads: 12,
+                min_image_bytes: 32_768,
+                unlock_copy_default: true,
+                floating_video_button: false,
+                translate_target_lang: "ja".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn v3_settings_persistence_and_bounds_clamping() {
+        let temp = TempDb::new("v3_settings_clamp");
+        {
+            let storage = Storage::open(&temp.db_path).expect("open db");
+
+            // Out-of-range low download_threads: 0 -> 1
+            storage.set_download_threads(0).unwrap();
+            assert_eq!(storage.get_settings().unwrap().download_threads, 1);
+
+            // Out-of-range high download_threads: 99 -> 16
+            storage.set_download_threads(99).unwrap();
+            assert_eq!(storage.get_settings().unwrap().download_threads, 16);
+
+            // Out-of-range high min_image_bytes (> 10 MiB): clamped to 10_485_760
+            storage.set_min_image_bytes(99_999_999).unwrap();
+            assert_eq!(storage.get_settings().unwrap().min_image_bytes, 10_485_760);
+
+            // Zero min_image_bytes allowed (disables filtering)
+            storage.set_min_image_bytes(0).unwrap();
+            assert_eq!(storage.get_settings().unwrap().min_image_bytes, 0);
+
+            // Persist all 5 v3 settings
+            storage.set_download_threads(6).unwrap();
+            storage.set_min_image_bytes(16 * 1024).unwrap();
+            storage.set_unlock_copy_default(true).unwrap();
+            storage.set_floating_video_button(false).unwrap();
+            storage.set_translate_target_lang("ko").unwrap();
+        }
+
+        // Reopen DB and verify all 5 v3 settings persist
+        let reopened = Storage::open(&temp.db_path).expect("reopen db");
+        let loaded = reopened.get_settings().unwrap();
+        assert_eq!(loaded.download_threads, 6);
+        assert_eq!(loaded.min_image_bytes, 16_384);
+        assert!(loaded.unlock_copy_default);
+        assert!(!loaded.floating_video_button);
+        assert_eq!(loaded.translate_target_lang, "ko");
+    }
+
+    #[test]
+    fn translate_target_lang_allowlist_and_persistence() {
+        assert!(is_supported_translate_lang("vi"));
+        assert!(is_supported_translate_lang("en"));
+        assert!(is_supported_translate_lang("zh-CN"));
+        assert!(!is_supported_translate_lang("xx"));
+        assert!(!is_supported_translate_lang(""));
+        assert!(!is_supported_translate_lang("vi; DROP TABLE settings;"));
+
+        let temp = TempDb::new("translate_lang");
+        {
+            let storage = Storage::open(&temp.db_path).expect("open db");
+            assert_eq!(storage.get_settings().unwrap().translate_target_lang, "vi");
+
+            assert!(storage.set_translate_target_lang("invalid").is_err());
+            assert!(storage.set_translate_target_lang("zh-CN").is_ok());
+        }
+
+        let reopened = Storage::open(&temp.db_path).expect("reopen db");
+        assert_eq!(
+            reopened.get_settings().unwrap().translate_target_lang,
+            "zh-CN"
         );
     }
 
@@ -898,11 +1085,26 @@ mod tests {
         assert_eq!(list[1].id, d1.id);
         assert!(storage.list_downloads(0).unwrap().is_empty());
 
-        // Clear removes non-in-progress entries, keeping active downloads.
+        // Clear removes non-in-progress/paused entries, keeping active & paused downloads.
+        let d3 = storage
+            .create_download(
+                "https://example.com/paused.mp4",
+                "paused.mp4",
+                "C:\\Users\\Test\\Downloads\\paused.mp4",
+                4096,
+            )
+            .expect("create d3");
+        let d3_paused = storage
+            .update_download_progress(d3.id, 1024, 4096, DownloadState::Paused)
+            .expect("pause d3");
+        assert_eq!(d3_paused.state, DownloadState::Paused);
+
         storage.clear_downloads().unwrap();
         let remaining = storage.list_downloads(10).unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, d2.id);
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, d3.id);
+        assert_eq!(remaining[0].state, DownloadState::Paused);
+        assert_eq!(remaining[1].id, d2.id);
     }
 
     #[test]

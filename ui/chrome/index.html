@@ -145,6 +145,24 @@
           <span id="adblock-count" class="adblock-count">0</span>
         </button>
 
+        <button
+          id="btn-unlock-copy"
+          class="icon-btn unlock-copy-btn"
+          type="button"
+          title="Unlock Copy (bypass copy/right-click blocks)"
+          aria-label="Unlock Copy"
+          aria-pressed="false"
+        >
+          <svg id="icon-unlock-off" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.6 0v1.9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <svg id="icon-unlock-on" class="hidden" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.4" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.4" />
+            <path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.3-1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </button>
+
         <div class="toolbar-divider" aria-hidden="true"></div>
 
         <button
@@ -172,6 +190,21 @@
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path d="M8 4v4l2.7 1.6M2.8 8a5.2 5.2 0 1 0 1.3-3.4M2.5 2.8v2.4h2.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
+        </button>
+        <button
+          id="btn-panel-media"
+          class="icon-btn media-btn"
+          type="button"
+          title="Media Sniffer"
+          aria-label="Media Sniffer"
+          aria-expanded="false"
+          aria-controls="chrome-drawer"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="2" y="3" width="12" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M6.6 5.7l3.7 2.3-3.7 2.3V5.7z" fill="currentColor" />
+          </svg>
+          <span id="media-badge" class="media-badge hidden">0</span>
         </button>
         <button
           id="btn-panel-downloads"
@@ -294,6 +327,47 @@
         <div id="history-list" class="drawer-list"></div>
       </div>
 
+      <!-- Media Sniffer Panel -->
+      <div id="panel-media" class="drawer-panel hidden" role="region" aria-label="Media Sniffer">
+        <div class="drawer-header">
+          <div class="media-header-left">
+            <h2 class="drawer-title">Media Sniffer</h2>
+            <div class="media-tabs" role="tablist" aria-label="Media type">
+              <button id="media-tab-videos" class="media-tab-btn is-active" type="button" role="tab" aria-selected="true">
+                Videos
+              </button>
+              <button id="media-tab-images" class="media-tab-btn" type="button" role="tab" aria-selected="false">
+                Images
+              </button>
+            </div>
+          </div>
+          <div class="drawer-header-actions">
+            <button id="btn-scan-media" class="btn-secondary" type="button">
+              Scan Page
+            </button>
+            <button class="icon-btn drawer-close-btn" type="button" data-close-drawer title="Close (Esc)" aria-label="Close drawer">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="media-videos-pane" class="media-pane">
+          <div id="media-videos-list" class="drawer-list"></div>
+        </div>
+        <div id="media-images-pane" class="media-pane hidden">
+          <div class="media-images-bar">
+            <span id="media-min-size-note" class="media-filter-note">
+              Filtering images &ge; 4 KB (skips tiny tracking pixels)
+            </span>
+            <button id="btn-download-all-images" class="btn-secondary" type="button">
+              Download All Images
+            </button>
+          </div>
+          <div id="media-images-list" class="drawer-list"></div>
+        </div>
+      </div>
+
       <!-- Downloads Panel -->
       <div id="panel-downloads" class="drawer-panel hidden" role="region" aria-label="Downloads">
         <div class="drawer-header">
@@ -308,6 +382,19 @@
               </svg>
             </button>
           </div>
+        </div>
+        <div class="torrent-bar">
+          <input
+            id="torrent-source-input"
+            class="drawer-search-input torrent-source-input"
+            type="text"
+            spellcheck="false"
+            placeholder="Paste magnet:? link or .torrent file path..."
+            aria-label="Magnet link or .torrent file path"
+          />
+          <button id="btn-start-torrent" class="btn-secondary" type="button">
+            Start Torrent
+          </button>
         </div>
         <div id="downloads-list" class="drawer-list"></div>
       </div>
@@ -389,6 +476,98 @@
               <option value="dark">Dark</option>
               <option value="light">Light</option>
               <option value="system">System</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Default Download Threads</div>
+              <div class="setting-desc">Parallel HTTP Range / HLS connections per download (1–16).</div>
+            </div>
+            <div class="setting-control-group">
+              <input
+                id="setting-download-threads-range"
+                class="setting-range"
+                type="range"
+                min="1"
+                max="16"
+                step="1"
+                value="8"
+                aria-label="Default Download Threads Slider"
+              />
+              <input
+                id="setting-download-threads"
+                class="setting-number-input"
+                type="number"
+                min="1"
+                max="16"
+                step="1"
+                value="8"
+                aria-label="Default Download Threads"
+              />
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Minimum Image Size Filter</div>
+              <div class="setting-desc">Hide smaller images in Media Sniffer &amp; Download All Images (0–10240 KB).</div>
+            </div>
+            <div class="setting-control-group">
+              <input
+                id="setting-min-image-kb"
+                class="setting-number-input"
+                type="number"
+                min="0"
+                max="10240"
+                step="1"
+                value="4"
+                aria-label="Minimum Image Size Filter (KB)"
+              />
+              <span class="setting-unit">KB</span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Default Unlock Copy</div>
+              <div class="setting-desc">Automatically enable copy &amp; right-click bypass on newly opened tabs.</div>
+            </div>
+            <label class="toggle-switch" aria-label="Default Unlock Copy Toggle">
+              <input id="setting-unlock-copy-default" type="checkbox" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Floating Video Download Button</div>
+              <div class="setting-desc">Show a floating download button when hovering over &lt;video&gt; players.</div>
+            </div>
+            <label class="toggle-switch" aria-label="Floating Video Download Button Toggle">
+              <input id="setting-floating-video-btn" type="checkbox" checked />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Translation Target Language</div>
+              <div class="setting-desc">Target language for right-click selection &amp; full-page translation.</div>
+            </div>
+            <select id="setting-translate-lang" class="setting-select" aria-label="Translation Target Language">
+              <option value="vi">Tiếng Việt (vi)</option>
+              <option value="en">English (en)</option>
+              <option value="ja">日本語 (ja)</option>
+              <option value="ko">한국어 (ko)</option>
+              <option value="zh-CN">简体中文 (zh-CN)</option>
+              <option value="fr">Français (fr)</option>
+              <option value="de">Deutsch (de)</option>
+              <option value="es">Español (es)</option>
+              <option value="th">ไทย (th)</option>
+              <option value="ru">Русский (ru)</option>
+              <option value="pt">Português (pt)</option>
+              <option value="id">Bahasa Indonesia (id)</option>
             </select>
           </div>
 

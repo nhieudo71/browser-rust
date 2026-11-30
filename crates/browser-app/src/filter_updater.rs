@@ -47,14 +47,34 @@ pub fn format_unix_utc(secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
+fn curl_filter_args(url: &str, dest_path: &Path) -> Result<Vec<String>, String> {
+    if !url.starts_with("https://") {
+        return Err("Refused non-HTTPS filter list URL".to_string());
+    }
+    Ok(vec![
+        "-fsSL".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "--max-redirs".to_string(),
+        "5".to_string(),
+        "--max-time".to_string(),
+        "30".to_string(),
+        "-o".to_string(),
+        dest_path.to_string_lossy().into_owned(),
+        "--".to_string(),
+        url.to_string(),
+    ])
+}
+
 fn download_with_curl(url: &str, dest_path: &Path) -> Result<(), String> {
     let tmp_path = dest_path.with_extension("txt.tmp");
     let _ = fs::remove_file(&tmp_path);
 
+    let args = curl_filter_args(url, &tmp_path)?;
     let output = Command::new("curl.exe")
-        .args(["-fsSL", "--max-time", "30", "-o"])
-        .arg(&tmp_path)
-        .arg(url)
+        .args(&args)
         .output()
         .map_err(|e| format!("failed to launch curl.exe: {e}"))?;
 
@@ -154,5 +174,17 @@ mod tests {
         assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
         // 2024-02-29 12:34:56 UTC (leap day)
         assert_eq!(format_unix_utc(1_709_210_096), "2024-02-29 12:34:56 UTC");
+    }
+
+    #[test]
+    fn curl_filter_args_enforce_https_and_end_of_options() {
+        let dest = Path::new("C:\\temp\\easylist.txt.tmp");
+        let args = curl_filter_args(EASYLIST_URL, dest).expect("https url allowed");
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--", EASYLIST_URL]));
+
+        assert!(curl_filter_args("http://easylist.to/easylist.txt", dest).is_err());
+        assert!(curl_filter_args("--output=pwn", dest).is_err());
     }
 }

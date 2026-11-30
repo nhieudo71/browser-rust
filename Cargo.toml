@@ -4,6 +4,8 @@ members = [
     "crates/adblock-core",
     "crates/storage",
     "crates/extensions",
+    "crates/downloader-core",
+    "crates/torrent-core",
     "crates/browser-app",
 ]
 

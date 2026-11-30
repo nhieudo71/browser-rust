@@ -6,8 +6,10 @@ rust-version.workspace = true
 
 [dependencies]
 adblock-core = { path = "../adblock-core" }
+downloader-core = { path = "../downloader-core" }
 extensions = { path = "../extensions" }
 storage = { path = "../storage" }
+torrent-core = { path = "../torrent-core" }
 tao = { workspace = true }
 wry = { workspace = true }
 serde = { workspace = true }
@@ -17,5 +19,5 @@ url = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 windows-core = "0.61"

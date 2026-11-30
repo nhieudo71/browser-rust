@@ -64,6 +64,42 @@ impl FromStr for SearchEngineId {
     }
 }
 
+/// Default target language code for native context-menu translation.
+pub const DEFAULT_TRANSLATE_TARGET_LANG: &str = "vi";
+
+/// Default parallel download threads for multi-thread HTTP Range / HLS downloads.
+pub const DEFAULT_DOWNLOAD_THREADS: u8 = 8;
+
+/// Minimum and maximum allowed parallel download threads.
+pub const MIN_DOWNLOAD_THREADS: u8 = 1;
+pub const MAX_DOWNLOAD_THREADS: u8 = 16;
+
+/// Default minimum image size in bytes for Media Drawer filtering (4 KiB).
+pub const DEFAULT_MIN_IMAGE_BYTES: u64 = 4096;
+
+/// Maximum configurable minimum image size filter in bytes (10 MiB = 10240 KiB).
+pub const MAX_MIN_IMAGE_BYTES: u64 = 10_485_760;
+
+/// Clamps `threads` to the safe inclusive range `1..=16`.
+pub fn clamp_download_threads(threads: u8) -> u8 {
+    threads.clamp(MIN_DOWNLOAD_THREADS, MAX_DOWNLOAD_THREADS)
+}
+
+/// Clamps `bytes` to the safe inclusive range `0..=10_485_760` (0 B – 10 MiB).
+pub fn clamp_min_image_bytes(bytes: u64) -> u64 {
+    bytes.min(MAX_MIN_IMAGE_BYTES)
+}
+
+/// Allowlist of supported target language codes for native context-menu translation.
+pub const SUPPORTED_TRANSLATE_LANGS: &[&str] = &[
+    "vi", "en", "ja", "ko", "zh-CN", "fr", "de", "es", "th", "ru", "pt", "id",
+];
+
+/// Returns `true` if `lang` is in the supported translation target language allowlist.
+pub fn is_supported_translate_lang(lang: &str) -> bool {
+    SUPPORTED_TRANSLATE_LANGS.contains(&lang)
+}
+
 /// Persisted browser settings loaded from the `settings` table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserSettings {
@@ -71,6 +107,11 @@ pub struct BrowserSettings {
     pub default_search_engine: SearchEngineId,
     pub filters_last_updated: Option<String>,
     pub filters_rule_count: usize,
+    pub download_threads: u8,
+    pub min_image_bytes: u64,
+    pub unlock_copy_default: bool,
+    pub floating_video_button: bool,
+    pub translate_target_lang: String,
 }
 
 impl Default for BrowserSettings {
@@ -80,6 +121,11 @@ impl Default for BrowserSettings {
             default_search_engine: SearchEngineId::DuckDuckGo,
             filters_last_updated: None,
             filters_rule_count: 0,
+            download_threads: DEFAULT_DOWNLOAD_THREADS,
+            min_image_bytes: DEFAULT_MIN_IMAGE_BYTES,
+            unlock_copy_default: false,
+            floating_video_button: true,
+            translate_target_lang: DEFAULT_TRANSLATE_TARGET_LANG.to_string(),
         }
     }
 }
@@ -89,6 +135,7 @@ impl Default for BrowserSettings {
 #[serde(rename_all = "snake_case")]
 pub enum DownloadState {
     InProgress,
+    Paused,
     Completed,
     Interrupted,
     Cancelled,
@@ -99,6 +146,7 @@ impl DownloadState {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::InProgress => "in_progress",
+            Self::Paused => "paused",
             Self::Completed => "completed",
             Self::Interrupted => "interrupted",
             Self::Cancelled => "cancelled",
@@ -118,6 +166,7 @@ impl FromStr for DownloadState {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "in_progress" => Ok(Self::InProgress),
+            "paused" => Ok(Self::Paused),
             "completed" => Ok(Self::Completed),
             "interrupted" => Ok(Self::Interrupted),
             "cancelled" => Ok(Self::Cancelled),

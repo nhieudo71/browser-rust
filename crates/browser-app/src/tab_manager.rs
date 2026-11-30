@@ -1,7 +1,11 @@
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use adblock_core::AdblockEngine;
+use downloader_core::HlsVariant;
 use storage::DownloadState;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
@@ -19,6 +23,17 @@ use wry::WebViewExtWindows;
 use crate::adblock_interceptor::{attach_adblock_interceptor, build_cosmetic_injection_script};
 use crate::ipc::{
     ContentIpcMessage, FindDirection, IpcCommand, ShortcutActionId, TabSummary, ZoomDirection,
+};
+use crate::media_sniffer::{
+    CONTENT_MEDIA_HOOK_INIT_JS, MediaItem, MediaKind, attach_media_sniffer, normalize_media_item,
+    normalize_media_url, upsert_media_item,
+};
+#[cfg(target_os = "windows")]
+use crate::translator::attach_context_menu;
+use crate::translator::{
+    CONTENT_TRANSLATE_INIT_JS, build_apply_page_translation_script,
+    build_collect_page_text_nodes_script, build_restore_translation_script,
+    build_selection_popup_script, build_selection_translate_trigger_script,
 };
 
 pub const DEFAULT_NEW_TAB_URL: &str = "about:blank";
@@ -194,6 +209,86 @@ pub const CONTENT_FIND_IN_PAGE_INIT_JS: &str = r#"(() => {
     clearHighlights();
   };
 })();"#;
+
+/// Builds the JavaScript snippet that enables or disables Unlock Copy in a Content WebView.
+pub fn build_unlock_copy_script(enabled: bool) -> String {
+    if enabled {
+        r#"(() => {
+  const styleId = 'browserrust-unlock-copy';
+  let style = document.getElementById(styleId);
+  if (!style) {
+    style = document.createElement('style');
+    style.id = styleId;
+    style.textContent = '*, *::before, *::after { user-select: text !important; -webkit-user-select: text !important; } body, p, span, div, article, section { cursor: auto; }';
+    const root = document.head || document.documentElement;
+    if (root) root.appendChild(style);
+  }
+  const events = ['copy', 'cut', 'contextmenu', 'selectstart', 'dragstart'];
+  if (!window.__browserRustUnlockCopyHandler) {
+    const handler = (e) => {
+      e.stopImmediatePropagation();
+    };
+    window.__browserRustUnlockCopyHandler = handler;
+    for (const evt of events) {
+      window.addEventListener(evt, handler, true);
+      document.addEventListener(evt, handler, true);
+    }
+  }
+  const inlineProps = ['oncopy', 'oncut', 'oncontextmenu', 'onselectstart', 'ondragstart'];
+  const targets = [document, document.documentElement, document.body];
+  for (const target of targets) {
+    if (!target) continue;
+    for (const prop of inlineProps) {
+      try { target[prop] = null; } catch (_) {}
+      if (typeof target.removeAttribute === 'function') {
+        target.removeAttribute(prop);
+      }
+    }
+  }
+  if (typeof document.querySelectorAll === 'function') {
+    const nodes = document.querySelectorAll('[oncopy],[oncut],[oncontextmenu],[onselectstart],[ondragstart]');
+    for (const node of nodes) {
+      for (const prop of inlineProps) {
+        try { node[prop] = null; } catch (_) {}
+        if (typeof node.removeAttribute === 'function') {
+          node.removeAttribute(prop);
+        }
+      }
+    }
+  }
+})();"#
+            .to_string()
+    } else {
+        r#"(() => {
+  const style = document.getElementById('browserrust-unlock-copy');
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+  }
+  const handler = window.__browserRustUnlockCopyHandler;
+  if (handler) {
+    const events = ['copy', 'cut', 'contextmenu', 'selectstart', 'dragstart'];
+    for (const evt of events) {
+      window.removeEventListener(evt, handler, true);
+      document.removeEventListener(evt, handler, true);
+    }
+    delete window.__browserRustUnlockCopyHandler;
+  }
+})();"#
+            .to_string()
+    }
+}
+
+/// Builds the JavaScript snippet that enables or disables the Floating Video Download Button.
+pub fn build_floating_video_button_script(enabled: bool) -> String {
+    format!(
+        "if (typeof window.__browserRustSetFloatingVideoBtn === 'function') {{ window.__browserRustSetFloatingVideoBtn({enabled}); }}"
+    )
+}
+
+/// Returns `true` if `raw` is a `magnet:` URI (case-insensitive, ignoring leading whitespace).
+pub fn is_magnet_uri(raw: &str) -> bool {
+    raw.trim_start().to_ascii_lowercase().starts_with("magnet:")
+}
 
 /// Returns `true` only for `about:blank` and `http:` / `https:` URLs.
 pub fn is_allowed_navigation_url(raw: &str) -> bool {
@@ -403,6 +498,60 @@ pub enum UserEvent {
         updated_at: Option<String>,
         message: String,
     },
+    MediaDetected {
+        window_id: WindowId,
+        tab_id: u64,
+        item: MediaItem,
+    },
+    HlsVariantsResolved {
+        window_id: WindowId,
+        tab_id: u64,
+        url: String,
+        variants: Vec<HlsVariant>,
+    },
+    MultiThreadDownloadProgress {
+        window_id: WindowId,
+        download_id: i64,
+        received_bytes: i64,
+        total_bytes: i64,
+        speed_bytes_per_sec: u64,
+        active_threads: u8,
+        state: DownloadState,
+        save_path: Option<String>,
+        error: Option<String>,
+    },
+    ContextTranslateSelection {
+        window_id: WindowId,
+        tab_id: u64,
+    },
+    ContextTranslatePage {
+        window_id: WindowId,
+        tab_id: u64,
+    },
+    ContextRestoreTranslation {
+        window_id: WindowId,
+        tab_id: u64,
+    },
+    SelectionTranslationReady {
+        window_id: WindowId,
+        tab_id: u64,
+        translated_text: String,
+        rect_x: f64,
+        rect_y: f64,
+        error: Option<String>,
+    },
+    BatchTranslationReady {
+        window_id: WindowId,
+        tab_id: u64,
+        request_id: String,
+        translations: Vec<String>,
+        error: Option<String>,
+    },
+    MagnetLinkRequested {
+        window_id: WindowId,
+        uri: String,
+    },
+    TorrentProgressTick,
 }
 
 /// Entry stored in the LIFO closed-tabs stack for `Ctrl+Shift+T` (`ReopenClosedTab`).
@@ -503,8 +652,12 @@ pub struct Tab {
     pub zoom_factor: f64,
     pub is_pinned: bool,
     pub is_muted: bool,
+    pub unlock_copy: bool,
+    pub is_translated: Arc<AtomicBool>,
+    pub detected_media: Vec<MediaItem>,
     pub webview: WebView,
     shared_url: Arc<RwLock<String>>,
+    hls_enrichment_requested: HashSet<String>,
     history_stack: Vec<String>,
     history_index: usize,
     pending_history_move: Option<HistoryDirection>,
@@ -591,6 +744,7 @@ pub struct TabManager {
     drawer_height: u32,
     proxy: EventLoopProxy<UserEvent>,
     adblock_engine: Arc<AdblockEngine>,
+    default_unlock_copy: bool,
 }
 
 impl TabManager {
@@ -602,6 +756,7 @@ impl TabManager {
         adblock_engine: Arc<AdblockEngine>,
         is_incognito: bool,
         initial_url: Option<&str>,
+        default_unlock_copy: bool,
     ) -> wry::Result<Self> {
         let mut manager = Self {
             window_id: window.id(),
@@ -617,6 +772,7 @@ impl TabManager {
             drawer_height: 0,
             proxy,
             adblock_engine,
+            default_unlock_copy,
         };
         let first_id = manager.create_tab(window, initial_url)?;
         manager.active_tab_id = first_id;
@@ -664,7 +820,7 @@ impl TabManager {
 
         let target_url = url
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_allowed_navigation_url(s))
             .unwrap_or(DEFAULT_NEW_TAB_URL)
             .to_string();
 
@@ -684,6 +840,8 @@ impl TabManager {
             .with_bounds(bounds)
             .with_visible(true)
             .with_initialization_script(CONTENT_FIND_IN_PAGE_INIT_JS)
+            .with_initialization_script(CONTENT_MEDIA_HOOK_INIT_JS)
+            .with_initialization_script(CONTENT_TRANSLATE_INIT_JS)
             .with_ipc_handler(move |request| {
                 if let Ok(msg) = serde_json::from_str::<ContentIpcMessage>(request.body()) {
                     let _ = proxy_ipc.send_event(UserEvent::ContentIpc {
@@ -717,6 +875,13 @@ impl TabManager {
                 });
             })
             .with_navigation_handler(move |nav_url| {
+                if is_magnet_uri(&nav_url) {
+                    let _ = proxy_nav.send_event(UserEvent::MagnetLinkRequested {
+                        window_id,
+                        uri: nav_url,
+                    });
+                    return false;
+                }
                 if is_allowed_navigation_url(&nav_url) {
                     let _ = proxy_nav.send_event(UserEvent::NavigationRequested {
                         window_id,
@@ -753,9 +918,31 @@ impl TabManager {
             eprintln!("Warning: failed to attach download handler for tab {tab_id}: {err}");
         }
 
+        if let Err(err) = attach_media_sniffer(
+            &webview,
+            window_id,
+            tab_id,
+            Arc::clone(&shared_url),
+            self.proxy.clone(),
+        ) {
+            eprintln!("Warning: failed to attach media sniffer for tab {tab_id}: {err}");
+        }
+
         #[cfg(target_os = "windows")]
         if let Err(err) = attach_accelerator_key_handler(&webview, window_id, self.proxy.clone()) {
             eprintln!("Warning: failed to attach accelerator key handler for tab {tab_id}: {err}");
+        }
+
+        let is_translated = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        if let Err(err) = attach_context_menu(
+            &webview,
+            window_id,
+            tab_id,
+            self.proxy.clone(),
+            Arc::clone(&is_translated),
+        ) {
+            eprintln!("Warning: failed to attach context menu hook for tab {tab_id}: {err}");
         }
 
         let tab = Tab {
@@ -769,8 +956,12 @@ impl TabManager {
             zoom_factor: 1.0,
             is_pinned: false,
             is_muted: false,
+            unlock_copy: self.default_unlock_copy,
+            is_translated,
+            detected_media: Vec::new(),
             webview,
             shared_url,
+            hls_enrichment_requested: HashSet::new(),
             history_stack: vec![target_url],
             history_index: 0,
             pending_history_move: None,
@@ -996,8 +1187,11 @@ impl TabManager {
         )
     }
 
-    /// Navigates the active tab to `url`.
+    /// Navigates the active tab to `url` (allowing only `http:`, `https:`, and `about:blank`).
     pub fn navigate_active(&mut self, url: &str) -> wry::Result<()> {
+        if !is_allowed_navigation_url(url) {
+            return Ok(());
+        }
         if let Some(tab) = self.tabs.get_mut(&self.active_tab_id) {
             tab.set_url(url);
             tab.is_loading = true;
@@ -1069,6 +1263,9 @@ impl TabManager {
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.is_loading = true;
             tab.blocked_count = 0;
+            tab.is_translated.store(false, Ordering::Relaxed);
+            tab.detected_media.clear();
+            tab.hls_enrichment_requested.clear();
             if !url.is_empty() {
                 tab.set_url(&url);
             }
@@ -1176,6 +1373,174 @@ impl TabManager {
         let _ = tab.webview.evaluate_script(&script);
     }
 
+    /// Records a detected media item for `tab_id` (validating HTTP(S) URL and deduplicating).
+    /// Returns `(changed, Option<(hls_url, referer)>)` when HLS master playlist enrichment should run.
+    pub fn record_detected_media(
+        &mut self,
+        tab_id: u64,
+        item: MediaItem,
+    ) -> (bool, Option<(String, String)>) {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return (false, None);
+        };
+        let fallback_ref = tab.url.clone();
+        let Some(normalized) = normalize_media_item(item, &fallback_ref) else {
+            return (false, None);
+        };
+        let mut hls_to_enrich = None;
+        if normalized.kind == MediaKind::Hls && normalized.variants.is_empty() {
+            let key = normalize_media_url(&normalized.url);
+            if tab.hls_enrichment_requested.insert(key) {
+                hls_to_enrich = Some((normalized.url.clone(), normalized.referer.clone()));
+            }
+        }
+        let changed = upsert_media_item(&mut tab.detected_media, normalized);
+        (changed, hls_to_enrich)
+    }
+
+    /// Attaches parsed HLS Master Playlist variants to an existing sniffed HLS item in `tab_id`.
+    pub fn apply_hls_variants(
+        &mut self,
+        tab_id: u64,
+        url: &str,
+        variants: Vec<HlsVariant>,
+    ) -> bool {
+        if variants.is_empty() {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return false;
+        };
+        let target_key = normalize_media_url(url);
+        if let Some(existing) = tab
+            .detected_media
+            .iter_mut()
+            .find(|m| normalize_media_url(&m.url) == target_key)
+        {
+            existing.variants = variants;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `(active_tab_id, detected_media)` for the currently active tab.
+    pub fn active_tab_media(&self) -> (u64, Vec<MediaItem>) {
+        let items = self
+            .tabs
+            .get(&self.active_tab_id)
+            .map(|t| t.detected_media.clone())
+            .unwrap_or_default();
+        (self.active_tab_id, items)
+    }
+
+    /// Triggers a DOM media scan inside the currently active Content WebView.
+    pub fn scan_active_tab_dom_media(&self) -> wry::Result<()> {
+        let Some(tab) = self.tabs.get(&self.active_tab_id) else {
+            return Ok(());
+        };
+        tab.webview.evaluate_script(
+            "if (typeof window.__browserRustScanMedia === 'function') { window.__browserRustScanMedia(); }",
+        )
+    }
+
+    /// Updates whether newly created tabs enable Unlock Copy by default.
+    pub fn set_default_unlock_copy(&mut self, enabled: bool) {
+        self.default_unlock_copy = enabled;
+    }
+
+    /// Toggles `unlock_copy` for the active tab and returns the new state.
+    pub fn toggle_unlock_copy_active(&mut self) -> Option<bool> {
+        let tab = self.tabs.get_mut(&self.active_tab_id)?;
+        tab.unlock_copy = !tab.unlock_copy;
+        Some(tab.unlock_copy)
+    }
+
+    /// Injects the Unlock Copy enable or disable script into `tab_id`.
+    pub fn inject_unlock_copy(&self, tab_id: u64) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let script = build_unlock_copy_script(tab.unlock_copy);
+        let _ = tab.webview.evaluate_script(&script);
+    }
+
+    /// Propagates the Floating Video Download Button setting into a specific tab's Content WebView.
+    pub fn inject_floating_video_button(&self, tab_id: u64, enabled: bool) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let script = build_floating_video_button_script(enabled);
+        let _ = tab.webview.evaluate_script(&script);
+    }
+
+    /// Propagates the Floating Video Download Button setting to all tabs in this window.
+    pub fn set_floating_video_button_all_tabs(&self, enabled: bool) {
+        let script = build_floating_video_button_script(enabled);
+        for tab in self.tabs.values() {
+            let _ = tab.webview.evaluate_script(&script);
+        }
+    }
+
+    /// Reads the current selection + bounding rect inside `tab_id` for floating popup translation.
+    pub fn trigger_selection_translate(&self, tab_id: u64) -> wry::Result<()> {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return Ok(());
+        };
+        tab.webview
+            .evaluate_script(&build_selection_translate_trigger_script())
+    }
+
+    /// Renders the Shadow-DOM translation popup inside `tab_id`.
+    pub fn show_selection_translation_popup(
+        &self,
+        tab_id: u64,
+        translated_text: &str,
+        rect_x: f64,
+        rect_y: f64,
+    ) -> wry::Result<()> {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return Ok(());
+        };
+        let script = build_selection_popup_script(translated_text, rect_x, rect_y);
+        tab.webview.evaluate_script(&script)
+    }
+
+    /// Collects visible DOM text nodes in `tab_id` for full-page batch translation.
+    pub fn trigger_page_translate(&self, tab_id: u64, request_id: &str) -> wry::Result<()> {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return Ok(());
+        };
+        let script = build_collect_page_text_nodes_script(request_id);
+        tab.webview.evaluate_script(&script)
+    }
+
+    /// Applies batch-translated strings in-place to `tab_id` and marks it translated.
+    pub fn apply_page_translation(
+        &self,
+        tab_id: u64,
+        request_id: &str,
+        translations: &[String],
+    ) -> wry::Result<bool> {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return Ok(false);
+        };
+        let script = build_apply_page_translation_script(request_id, translations);
+        tab.webview.evaluate_script(&script)?;
+        tab.is_translated.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Restores original text nodes in `tab_id` from `WeakMap` and clears its translated flag.
+    pub fn restore_page_translation(&self, tab_id: u64) -> wry::Result<bool> {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return Ok(false);
+        };
+        tab.webview
+            .evaluate_script(&build_restore_translation_script())?;
+        tab.is_translated.store(false, Ordering::Relaxed);
+        Ok(true)
+    }
+
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
         self.tab_order
             .iter()
@@ -1189,6 +1554,9 @@ impl TabManager {
                 zoom_factor: t.zoom_factor,
                 is_pinned: t.is_pinned,
                 is_muted: t.is_muted,
+                media_count: t.detected_media.len(),
+                unlock_copy: t.unlock_copy,
+                is_translated: t.is_translated.load(Ordering::Relaxed),
             })
             .collect()
     }
@@ -1328,7 +1696,12 @@ mod tests {
         assert!(!is_allowed_navigation_url("ms-msedge:settings"));
         assert!(!is_allowed_navigation_url("edge://settings"));
         assert!(!is_allowed_navigation_url("about:srcdoc"));
+        assert!(!is_allowed_navigation_url("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"));
         assert!(!is_allowed_navigation_url("not a url"));
+
+        assert!(is_magnet_uri("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"));
+        assert!(is_magnet_uri("  MAGNET:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"));
+        assert!(!is_magnet_uri("https://example.com/file.torrent"));
     }
 
     #[test]
@@ -1373,5 +1746,40 @@ mod tests {
             map_accelerator_key_to_shortcut(0x41, false, false, false),
             None
         );
+    }
+
+    #[test]
+    fn unlock_copy_script_enables_and_disables_cleanly() {
+        let enable_js = build_unlock_copy_script(true);
+        assert!(enable_js.contains("browserrust-unlock-copy"));
+        assert!(enable_js.contains("user-select: text !important"));
+        assert!(enable_js.contains("-webkit-user-select: text !important"));
+        assert!(enable_js.contains("stopImmediatePropagation()"));
+        for evt in ["copy", "cut", "contextmenu", "selectstart", "dragstart"] {
+            assert!(
+                enable_js.contains(&format!("'{evt}'")),
+                "enable script missing event {evt}"
+            );
+        }
+        for prop in [
+            "oncopy",
+            "oncut",
+            "oncontextmenu",
+            "onselectstart",
+            "ondragstart",
+        ] {
+            assert!(
+                enable_js.contains(prop),
+                "enable script missing inline handler clearing for {prop}"
+            );
+        }
+        assert!(enable_js.contains("addEventListener(evt, handler, true)"));
+
+        let disable_js = build_unlock_copy_script(false);
+        assert!(disable_js.contains("browserrust-unlock-copy"));
+        assert!(disable_js.contains("removeChild(style)"));
+        assert!(disable_js.contains("removeEventListener(evt, handler, true)"));
+        assert!(disable_js.contains("delete window.__browserRustUnlockCopyHandler"));
+        assert!(!disable_js.contains("stopImmediatePropagation"));
     }
 }

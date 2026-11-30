@@ -4,20 +4,27 @@ mod adblock_interceptor;
 mod download_manager;
 mod filter_updater;
 mod ipc;
+mod media_sniffer;
 mod tab_manager;
+mod translator;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use adblock_core::AdblockEngine;
+use downloader_core::{
+    DownloadControl, DownloadRequest, filename_from_url, sanitize_filename, validate_http_url,
+};
 use extensions::ExtensionManager;
+use torrent_core::{TorrentManager, TorrentSnapshot, TorrentStatus};
 
 use storage::{
     Bookmark, DownloadEntry, DownloadState, ExtensionKind, ExtensionRecord, HistoryEntry,
-    SearchEngineId, Storage, StorageError,
+    SearchEngineId, Storage, StorageError, clamp_download_threads, clamp_min_image_bytes,
 };
 use tao::{
     dpi::LogicalSize,
@@ -31,10 +38,11 @@ use wry::{
 };
 
 use ipc::{
-    AdblockToggleScope, BrowserStatePayload, ContentIpcMessage, IpcCommand, IpcEvent,
-    ShortcutActionId, ZoomDirection, resolve_omnibox_input,
+    AdblockToggleScope, BrowserStatePayload, ContentIpcMessage, DownloadItemView, IpcCommand,
+    IpcEvent, ShortcutActionId, ZoomDirection, resolve_omnibox_input,
 };
-use tab_manager::{DEFAULT_NEW_TAB_URL, TabManager, UserEvent};
+use media_sniffer::MediaItem;
+use tab_manager::{DEFAULT_NEW_TAB_URL, TabManager, UserEvent, is_magnet_uri};
 
 const CHROME_HTML: &str = include_str!("../../../ui/chrome/index.html");
 const CHROME_CSS: &str = include_str!("../../../ui/chrome/styles.css");
@@ -64,6 +72,15 @@ fn open_storage() -> Result<Storage, StorageError> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct DownloadTelemetry {
+    speed_bytes_per_sec: u64,
+    active_threads: u8,
+    peers: Option<u32>,
+    seeds: Option<u32>,
+    is_torrent: bool,
+}
+
 struct AppState {
     storage: Storage,
     search_engine: SearchEngineId,
@@ -77,7 +94,18 @@ struct AppState {
     last_history_limit: usize,
     download_tokens: HashMap<u64, i64>,
     db_to_token: HashMap<i64, u64>,
+    mt_controls: HashMap<i64, Arc<DownloadControl>>,
+    torrent_manager: Arc<TorrentManager>,
+    torrent_poller_running: Arc<AtomicBool>,
+    torrent_map: HashMap<i64, (WindowId, u64)>,
+    download_telemetry: HashMap<i64, DownloadTelemetry>,
     extension_manager: ExtensionManager,
+    download_threads: u8,
+    min_image_bytes: u64,
+    unlock_copy_default: bool,
+    floating_video_button: bool,
+    translate_target_lang: String,
+    next_translate_seq: u64,
 }
 
 impl AppState {
@@ -119,7 +147,20 @@ impl AppState {
             last_history_limit: 100,
             download_tokens: HashMap::new(),
             db_to_token: HashMap::new(),
+            mt_controls: HashMap::new(),
+            torrent_manager: Arc::new(
+                TorrentManager::new().expect("failed to initialize TorrentManager"),
+            ),
+            torrent_poller_running: Arc::new(AtomicBool::new(false)),
+            torrent_map: HashMap::new(),
+            download_telemetry: HashMap::new(),
             extension_manager,
+            download_threads: settings.download_threads,
+            min_image_bytes: settings.min_image_bytes,
+            unlock_copy_default: settings.unlock_copy_default,
+            floating_video_button: settings.floating_video_button,
+            translate_target_lang: settings.translate_target_lang,
+            next_translate_seq: 1,
         }
     }
 
@@ -249,6 +290,45 @@ impl AppState {
         Ok(())
     }
 
+    fn set_download_threads(&mut self, threads: u8) -> Result<(), StorageError> {
+        let clamped = clamp_download_threads(threads);
+        self.storage.set_download_threads(clamped)?;
+        self.download_threads = clamped;
+        Ok(())
+    }
+
+    fn set_min_image_bytes(&mut self, bytes: u64) -> Result<(), StorageError> {
+        let clamped = clamp_min_image_bytes(bytes);
+        self.storage.set_min_image_bytes(clamped)?;
+        self.min_image_bytes = clamped;
+        Ok(())
+    }
+
+    fn set_unlock_copy_default(&mut self, enabled: bool) -> Result<(), StorageError> {
+        self.storage.set_unlock_copy_default(enabled)?;
+        self.unlock_copy_default = enabled;
+        Ok(())
+    }
+
+    fn set_floating_video_button(&mut self, enabled: bool) -> Result<(), StorageError> {
+        self.storage.set_floating_video_button(enabled)?;
+        self.floating_video_button = enabled;
+        Ok(())
+    }
+
+    fn set_translate_target_lang(&mut self, lang: &str) -> Result<(), StorageError> {
+        let trimmed = lang.trim();
+        self.storage.set_translate_target_lang(trimmed)?;
+        self.translate_target_lang = trimmed.to_string();
+        Ok(())
+    }
+
+    fn next_translate_request_id(&mut self, tab_id: u64) -> String {
+        let seq = self.next_translate_seq;
+        self.next_translate_seq = self.next_translate_seq.wrapping_add(1);
+        format!("tr_{tab_id}_{seq}")
+    }
+
     fn record_download_started(
         &mut self,
         token: u64,
@@ -286,17 +366,44 @@ impl AppState {
         Ok(Some(entry))
     }
 
-    fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>, StorageError> {
-        self.storage.list_downloads(limit)
+    fn to_download_view(&self, entry: DownloadEntry) -> DownloadItemView {
+        if let Some(tel) = self.download_telemetry.get(&entry.id) {
+            DownloadItemView {
+                entry,
+                speed_bytes_per_sec: tel.speed_bytes_per_sec,
+                active_threads: tel.active_threads,
+                peers: tel.peers,
+                seeds: tel.seeds,
+                is_torrent: tel.is_torrent,
+            }
+        } else {
+            DownloadItemView::from_entry(entry)
+        }
+    }
+
+    fn list_download_views(&self, limit: usize) -> Result<Vec<DownloadItemView>, StorageError> {
+        let entries = self.storage.list_downloads(limit)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| self.to_download_view(e))
+            .collect())
     }
 
     fn get_download(&self, id: i64) -> Result<Option<DownloadEntry>, StorageError> {
         self.storage.get_download(id)
     }
 
-    fn clear_downloads(&self) -> Result<Vec<DownloadEntry>, StorageError> {
+    fn clear_downloads(&mut self) -> Result<Vec<DownloadItemView>, StorageError> {
         self.storage.clear_downloads()?;
-        self.storage.list_downloads(100)
+        let active_ids: std::collections::HashSet<i64> = self
+            .storage
+            .list_downloads(100)?
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        self.download_telemetry
+            .retain(|id, _| active_ids.contains(id));
+        self.list_download_views(100)
     }
 
     fn take_download_token(&mut self, id: i64) -> Option<u64> {
@@ -506,11 +613,59 @@ struct BrowserWindowState {
     incognito_downloads: Vec<DownloadEntry>,
     incognito_download_tokens: HashMap<u64, i64>,
     incognito_id_to_token: HashMap<i64, u64>,
+    incognito_mt_controls: HashMap<i64, Arc<DownloadControl>>,
+    incognito_torrent_ids: HashMap<i64, u64>,
+    incognito_download_telemetry: HashMap<i64, DownloadTelemetry>,
     next_incognito_download_id: i64,
     incognito_extension_storage: HashMap<(String, String), serde_json::Value>,
 }
 
 impl BrowserWindowState {
+    fn to_incognito_download_view(&self, entry: DownloadEntry) -> DownloadItemView {
+        if let Some(tel) = self.incognito_download_telemetry.get(&entry.id) {
+            DownloadItemView {
+                entry,
+                speed_bytes_per_sec: tel.speed_bytes_per_sec,
+                active_threads: tel.active_threads,
+                peers: tel.peers,
+                seeds: tel.seeds,
+                is_torrent: tel.is_torrent,
+            }
+        } else {
+            DownloadItemView::from_entry(entry)
+        }
+    }
+
+    fn incognito_download_views(&self) -> Vec<DownloadItemView> {
+        self.incognito_downloads
+            .iter()
+            .cloned()
+            .map(|e| self.to_incognito_download_view(e))
+            .collect()
+    }
+
+    fn create_incognito_mt_download(
+        &mut self,
+        url: &str,
+        filename: &str,
+        save_path: &str,
+        total_bytes: i64,
+    ) -> DownloadEntry {
+        let id = self.next_incognito_download_id;
+        self.next_incognito_download_id -= 1;
+        let entry = DownloadEntry {
+            id,
+            url: url.to_string(),
+            filename: filename.to_string(),
+            save_path: save_path.to_string(),
+            total_bytes,
+            received_bytes: 0,
+            state: DownloadState::InProgress,
+            started_at: filter_updater::current_utc_timestamp(),
+        };
+        self.incognito_downloads.insert(0, entry.clone());
+        entry
+    }
     fn record_incognito_download_started(
         &mut self,
         token: u64,
@@ -575,17 +730,24 @@ impl BrowserWindowState {
     fn cancel_incognito_download(&mut self, id: i64) -> Option<DownloadEntry> {
         self.incognito_downloads
             .iter_mut()
-            .find(|d| d.id == id && d.state == DownloadState::InProgress)
+            .find(|d| {
+                d.id == id
+                    && (d.state == DownloadState::InProgress || d.state == DownloadState::Paused)
+            })
             .map(|d| {
                 d.state = DownloadState::Cancelled;
                 d.clone()
             })
     }
 
-    fn clear_incognito_downloads(&mut self) -> Vec<DownloadEntry> {
+    fn clear_incognito_downloads(&mut self) -> Vec<DownloadItemView> {
         self.incognito_downloads
-            .retain(|d| d.state == DownloadState::InProgress);
-        self.incognito_downloads.clone()
+            .retain(|d| d.state == DownloadState::InProgress || d.state == DownloadState::Paused);
+        let active_ids: std::collections::HashSet<i64> =
+            self.incognito_downloads.iter().map(|d| d.id).collect();
+        self.incognito_download_telemetry
+            .retain(|id, _| active_ids.contains(id));
+        self.incognito_download_views()
     }
 }
 
@@ -595,6 +757,7 @@ fn spawn_browser_window(
     adblock_engine: &Arc<AdblockEngine>,
     windows: &mut HashMap<WindowId, BrowserWindowState>,
     is_incognito: bool,
+    default_unlock_copy: bool,
 ) -> Result<WindowId, Box<dyn std::error::Error>> {
     let title = if is_incognito {
         "BrowserRust (Private)"
@@ -626,6 +789,7 @@ fn spawn_browser_window(
         Arc::clone(adblock_engine),
         is_incognito,
         Some(DEFAULT_NEW_TAB_URL),
+        default_unlock_copy,
     )?;
 
     let ipc_proxy = proxy.clone();
@@ -656,6 +820,9 @@ fn spawn_browser_window(
             incognito_downloads: Vec::new(),
             incognito_download_tokens: HashMap::new(),
             incognito_id_to_token: HashMap::new(),
+            incognito_mt_controls: HashMap::new(),
+            incognito_torrent_ids: HashMap::new(),
+            incognito_download_telemetry: HashMap::new(),
             next_incognito_download_id: -1,
             incognito_extension_storage: HashMap::new(),
         },
@@ -694,8 +861,289 @@ fn emit_state_update(win: &BrowserWindowState, app_state: &AppState) {
         is_incognito: win.is_incognito,
         filters_last_updated: app_state.filters_last_updated.clone(),
         filters_rule_count: app_state.filters_rule_count,
+        active_media_count: active.map(|t| t.detected_media.len()).unwrap_or(0),
+        download_threads: app_state.download_threads,
+        min_image_bytes: app_state.min_image_bytes,
+        unlock_copy_default: app_state.unlock_copy_default,
+        floating_video_button: app_state.floating_video_button,
+        translate_target_lang: app_state.translate_target_lang.clone(),
     };
     emit_event(&win.chrome_webview, &IpcEvent::StateUpdate(payload));
+}
+
+fn spawn_hls_enrichment(
+    window_id: WindowId,
+    tab_id: u64,
+    url: String,
+    referer: String,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    std::thread::spawn(move || {
+        let ref_opt = if referer.trim().is_empty() {
+            None
+        } else {
+            Some(referer.as_str())
+        };
+        if let Ok(variants) = downloader_core::hls::fetch_and_parse_master(&url, ref_opt, None)
+            && !variants.is_empty()
+        {
+            let _ = proxy.send_event(UserEvent::HlsVariantsResolved {
+                window_id,
+                tab_id,
+                url,
+                variants,
+            });
+        }
+    });
+}
+
+fn handle_detected_media_items(
+    window_id: WindowId,
+    tab_id: u64,
+    items: Vec<MediaItem>,
+    win: &mut BrowserWindowState,
+    app_state: &AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    let mut any_changed = false;
+    for item in items.into_iter().take(120) {
+        let (changed, hls_to_enrich) = win.tab_manager.record_detected_media(tab_id, item);
+        if changed {
+            any_changed = true;
+        }
+        if let Some((hls_url, referer)) = hls_to_enrich {
+            spawn_hls_enrichment(window_id, tab_id, hls_url, referer, proxy.clone());
+        }
+    }
+    if any_changed {
+        emit_state_update(win, app_state);
+        if tab_id == win.tab_manager.active_tab_id() {
+            let (active_id, media) = win.tab_manager.active_tab_media();
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::TabMediaData {
+                    tab_id: active_id,
+                    items: media,
+                },
+            );
+        }
+    }
+}
+
+fn start_media_download(
+    window_id: WindowId,
+    win: &mut BrowserWindowState,
+    app_state: &mut AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+    url: &str,
+    filename: Option<String>,
+    referer: Option<String>,
+    is_hls: bool,
+    audio_url: Option<String>,
+) -> Result<(), String> {
+    let parsed = validate_http_url(url).map_err(|e| e.to_string())?;
+    let effective_is_hls = is_hls
+        || parsed.path().to_ascii_lowercase().ends_with(".m3u8")
+        || parsed
+            .query()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains(".m3u8");
+
+    let safe_name = match filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => sanitize_filename(name),
+        None => filename_from_url(&parsed),
+    };
+
+    let dest_dir = download_manager::default_downloads_dir();
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let initial_save_path = dest_dir.join(&safe_name).to_string_lossy().to_string();
+
+    let effective_referer = referer
+        .filter(|r| validate_http_url(r).is_ok())
+        .or_else(|| {
+            win.tab_manager
+                .active_tab()
+                .map(|t| t.url.clone())
+                .filter(|u| validate_http_url(u).is_ok())
+        });
+
+    let safe_audio_url = audio_url.filter(|u| validate_http_url(u).is_ok());
+
+    let threads = clamp_download_threads(app_state.download_threads);
+    let control = Arc::new(DownloadControl::new());
+    let telemetry = DownloadTelemetry {
+        speed_bytes_per_sec: 0,
+        active_threads: threads,
+        peers: None,
+        seeds: None,
+        is_torrent: false,
+    };
+
+    let (download_id, view) = if win.is_incognito {
+        let entry =
+            win.create_incognito_mt_download(parsed.as_str(), &safe_name, &initial_save_path, 0);
+        let id = entry.id;
+        win.incognito_mt_controls.insert(id, Arc::clone(&control));
+        win.incognito_download_telemetry.insert(id, telemetry);
+        let view = win.to_incognito_download_view(entry);
+        (id, view)
+    } else {
+        let entry = app_state
+            .storage
+            .create_download(parsed.as_str(), &safe_name, &initial_save_path, 0)
+            .map_err(|e| format!("Failed to create download record: {e}"))?;
+        let id = entry.id;
+        app_state.mt_controls.insert(id, Arc::clone(&control));
+        app_state.download_telemetry.insert(id, telemetry);
+        let view = app_state.to_download_view(entry);
+        (id, view)
+    };
+
+    emit_event(
+        &win.chrome_webview,
+        &IpcEvent::DownloadProgress { item: view },
+    );
+
+    let mut req = DownloadRequest::new(parsed.as_str(), dest_dir);
+    req.filename = Some(safe_name);
+    req.referer = effective_referer;
+    req.threads = threads;
+    req.audio_url = safe_audio_url;
+
+    download_manager::spawn_multi_thread_download(
+        window_id,
+        download_id,
+        req,
+        effective_is_hls,
+        control,
+        proxy.clone(),
+    );
+
+    Ok(())
+}
+
+fn map_torrent_status(status: TorrentStatus) -> DownloadState {
+    match status {
+        TorrentStatus::Initializing | TorrentStatus::Downloading => DownloadState::InProgress,
+        TorrentStatus::Paused => DownloadState::Paused,
+        TorrentStatus::Completed => DownloadState::Completed,
+        TorrentStatus::Cancelled => DownloadState::Cancelled,
+        TorrentStatus::Error => DownloadState::Interrupted,
+    }
+}
+
+const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn validate_local_torrent_file(path_str: &str) -> Result<&Path, String> {
+    let trimmed = path_str.trim();
+    if !download_manager::is_torrent_file_path(trimmed) {
+        return Err("Enter a valid magnet:? URI or an existing local .torrent file path.".to_string());
+    }
+    let local_path = Path::new(trimmed);
+    let meta = std::fs::metadata(local_path).map_err(|_| {
+        "Enter a valid magnet:? URI or an existing local .torrent file path.".to_string()
+    })?;
+    if !meta.is_file() {
+        return Err(
+            "Enter a valid magnet:? URI or an existing local .torrent file path.".to_string(),
+        );
+    }
+    if meta.len() > MAX_TORRENT_FILE_BYTES {
+        return Err("Torrent metadata file exceeds 16 MiB safety limit.".to_string());
+    }
+    Ok(local_path)
+}
+
+fn start_torrent_download(
+    window_id: WindowId,
+    win: &mut BrowserWindowState,
+    app_state: &mut AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+    source: &str,
+) -> Result<(), String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a magnet:? link or local .torrent file path.".to_string());
+    }
+
+    let dest_dir = download_manager::default_downloads_dir();
+    let _ = std::fs::create_dir_all(&dest_dir);
+
+    let snapshot = if is_magnet_uri(trimmed) {
+        app_state
+            .torrent_manager
+            .start_magnet(trimmed, &dest_dir, win.is_incognito)
+    } else {
+        let local_path = validate_local_torrent_file(trimmed)?;
+        app_state
+            .torrent_manager
+            .start_torrent_file(local_path, &dest_dir, win.is_incognito)
+    }
+    .map_err(|e| e.to_string())?;
+
+    let telemetry = DownloadTelemetry {
+        speed_bytes_per_sec: snapshot.speed_bytes_per_sec,
+        active_threads: 0,
+        peers: Some(snapshot.peers),
+        seeds: Some(snapshot.seeds),
+        is_torrent: true,
+    };
+    let save_path_str = snapshot.save_path.to_string_lossy().to_string();
+    let total_i64 = snapshot.total_bytes.min(i64::MAX as u64) as i64;
+
+    let view = if win.is_incognito {
+        let entry =
+            win.create_incognito_mt_download(trimmed, &snapshot.name, &save_path_str, total_i64);
+        let id = entry.id;
+        win.incognito_torrent_ids.insert(id, snapshot.id);
+        win.incognito_download_telemetry.insert(id, telemetry);
+        win.to_incognito_download_view(entry)
+    } else {
+        let entry = app_state
+            .storage
+            .create_download(trimmed, &snapshot.name, &save_path_str, total_i64)
+            .map_err(|e| format!("Failed to create torrent record: {e}"))?;
+        let id = entry.id;
+        app_state.torrent_map.insert(id, (window_id, snapshot.id));
+        app_state.download_telemetry.insert(id, telemetry);
+        app_state.to_download_view(entry)
+    };
+
+    emit_event(
+        &win.chrome_webview,
+        &IpcEvent::DownloadProgress { item: view },
+    );
+
+    download_manager::ensure_torrent_poller(
+        Arc::clone(&app_state.torrent_manager),
+        proxy.clone(),
+        Arc::clone(&app_state.torrent_poller_running),
+    );
+
+    Ok(())
+}
+
+fn apply_torrent_snapshot_to_telemetry(snap: &TorrentSnapshot) -> DownloadTelemetry {
+    let terminal = matches!(
+        snap.status,
+        TorrentStatus::Completed | TorrentStatus::Cancelled | TorrentStatus::Error
+    );
+    DownloadTelemetry {
+        speed_bytes_per_sec: if terminal || snap.status == TorrentStatus::Paused {
+            0
+        } else {
+            snap.speed_bytes_per_sec
+        },
+        active_threads: 0,
+        peers: Some(if terminal { 0 } else { snap.peers }),
+        seeds: Some(if terminal { 0 } else { snap.seeds }),
+        is_torrent: true,
+    }
 }
 
 fn broadcast_state_updates(windows: &HashMap<WindowId, BrowserWindowState>, app_state: &AppState) {
@@ -792,7 +1240,14 @@ fn handle_shortcut_action(
     proxy: &EventLoopProxy<UserEvent>,
 ) {
     if action == ShortcutActionId::NewIncognitoWindow {
-        if let Err(err) = spawn_browser_window(target, proxy, adblock_engine, windows, true) {
+        if let Err(err) = spawn_browser_window(
+            target,
+            proxy,
+            adblock_engine,
+            windows,
+            true,
+            app_state.unlock_copy_default,
+        ) {
             if let Some(win) = windows.get(&window_id) {
                 emit_event(
                     &win.chrome_webview,
@@ -1012,7 +1467,14 @@ fn handle_ipc_command(
 ) {
     match cmd {
         IpcCommand::NewIncognitoWindow => {
-            if let Err(err) = spawn_browser_window(target, proxy, adblock_engine, windows, true) {
+            if let Err(err) = spawn_browser_window(
+                target,
+                proxy,
+                adblock_engine,
+                windows,
+                true,
+                app_state.unlock_copy_default,
+            ) {
                 if let Some(win) = windows.get(&window_id) {
                     emit_event(
                         &win.chrome_webview,
@@ -1126,6 +1588,86 @@ fn handle_ipc_command(
             broadcast_state_updates(windows, app_state);
             return;
         }
+        IpcCommand::SetDownloadThreads { threads } => {
+            if let Err(err) = app_state.set_download_threads(threads) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to save download threads: {err}"),
+                        },
+                    );
+                }
+            }
+            broadcast_state_updates(windows, app_state);
+            return;
+        }
+        IpcCommand::SetMinImageBytes { bytes } => {
+            if let Err(err) = app_state.set_min_image_bytes(bytes) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to save minimum image size filter: {err}"),
+                        },
+                    );
+                }
+            }
+            broadcast_state_updates(windows, app_state);
+            return;
+        }
+        IpcCommand::SetUnlockCopyDefault { enabled } => {
+            if let Err(err) = app_state.set_unlock_copy_default(enabled) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to save default Unlock Copy setting: {err}"),
+                        },
+                    );
+                }
+            } else {
+                for win in windows.values_mut() {
+                    win.tab_manager.set_default_unlock_copy(enabled);
+                }
+            }
+            broadcast_state_updates(windows, app_state);
+            return;
+        }
+        IpcCommand::SetFloatingVideoButton { enabled } => {
+            if let Err(err) = app_state.set_floating_video_button(enabled) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!(
+                                "Failed to save floating video button setting: {err}"
+                            ),
+                        },
+                    );
+                }
+            } else {
+                for win in windows.values() {
+                    win.tab_manager.set_floating_video_button_all_tabs(enabled);
+                }
+            }
+            broadcast_state_updates(windows, app_state);
+            return;
+        }
+        IpcCommand::SetTranslateTargetLang { lang } => {
+            if let Err(err) = app_state.set_translate_target_lang(&lang) {
+                if let Some(win) = windows.get(&window_id) {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to save translation language: {err}"),
+                        },
+                    );
+                }
+            }
+            broadcast_state_updates(windows, app_state);
+            return;
+        }
         IpcCommand::ShortcutAction { action } => {
             handle_shortcut_action(
                 action,
@@ -1166,6 +1708,29 @@ fn handle_ipc_command(
                 .as_deref()
                 .map(|raw| resolve_omnibox_input(raw, app_state.search_engine.as_str()))
                 .filter(|s| !s.is_empty());
+            if let Some(ref target_url) = resolved
+                && is_magnet_uri(target_url)
+            {
+                match start_torrent_download(window_id, win, app_state, proxy, target_url) {
+                    Ok(()) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::OpenPanel {
+                                panel: "downloads".to_string(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Torrent failed: {err}"),
+                            },
+                        );
+                    }
+                }
+                return;
+            }
             if let Err(err) = win.tab_manager.create_tab(&win.window, resolved.as_deref()) {
                 emit_event(
                     &win.chrome_webview,
@@ -1179,6 +1744,14 @@ fn handle_ipc_command(
         IpcCommand::SwitchTab { tab_id } => {
             win.tab_manager.switch_tab(tab_id);
             emit_state_update(win, app_state);
+            let (active_id, items) = win.tab_manager.active_tab_media();
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::TabMediaData {
+                    tab_id: active_id,
+                    items,
+                },
+            );
         }
         IpcCommand::CloseTab { tab_id } => {
             if let Err(err) = win.tab_manager.close_tab(&win.window, tab_id) {
@@ -1194,6 +1767,27 @@ fn handle_ipc_command(
         IpcCommand::Navigate { input } => {
             let target_url = resolve_omnibox_input(&input, app_state.search_engine.as_str());
             if target_url.is_empty() {
+                return;
+            }
+            if is_magnet_uri(&target_url) {
+                match start_torrent_download(window_id, win, app_state, proxy, &target_url) {
+                    Ok(()) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::OpenPanel {
+                                panel: "downloads".to_string(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Torrent failed: {err}"),
+                            },
+                        );
+                    }
+                }
                 return;
             }
             if let Err(err) = win.tab_manager.navigate_active(&target_url) {
@@ -1337,11 +1931,11 @@ fn handle_ipc_command(
                 emit_event(
                     &win.chrome_webview,
                     &IpcEvent::DownloadsData {
-                        items: win.incognito_downloads.clone(),
+                        items: win.incognito_download_views(),
                     },
                 );
             } else {
-                match app_state.list_downloads(100) {
+                match app_state.list_download_views(100) {
                     Ok(items) => {
                         emit_event(&win.chrome_webview, &IpcEvent::DownloadsData { items });
                     }
@@ -1376,34 +1970,103 @@ fn handle_ipc_command(
                 }
             }
         }
-        IpcCommand::CancelDownload { id } => {
+        IpcCommand::StartTorrent { source } => {
+            if let Err(err) = start_torrent_download(window_id, win, app_state, proxy, &source) {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ErrorToast {
+                        message: format!("Failed to start torrent: {err}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::PauseDownload { id } => {
             if win.is_incognito {
-                if let Some(token) = win.take_incognito_download_token(id)
-                    && let Err(err) = download_manager::cancel_download(token)
-                {
-                    emit_event(
-                        &win.chrome_webview,
-                        &IpcEvent::ErrorToast {
-                            message: format!("Failed to cancel download: {err}"),
-                        },
-                    );
+                if let Some(&torrent_id) = win.incognito_torrent_ids.get(&id) {
+                    match app_state.torrent_manager.pause(torrent_id) {
+                        Ok(snap) => {
+                            win.incognito_download_telemetry
+                                .insert(id, apply_torrent_snapshot_to_telemetry(&snap));
+                            if let Some(entry) = win
+                                .incognito_downloads
+                                .iter_mut()
+                                .find(|d| d.id == id)
+                                .map(|d| {
+                                    d.state = DownloadState::Paused;
+                                    d.clone()
+                                })
+                            {
+                                let view = win.to_incognito_download_view(entry);
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::DownloadProgress { item: view },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Failed to pause torrent: {err}"),
+                                },
+                            );
+                        }
+                    }
+                } else if let Some(ctrl) = win.incognito_mt_controls.get(&id) {
+                    ctrl.pause();
+                    if let Some(tel) = win.incognito_download_telemetry.get_mut(&id) {
+                        tel.speed_bytes_per_sec = 0;
+                    }
+                    if let Some(entry) = win
+                        .incognito_downloads
+                        .iter_mut()
+                        .find(|d| d.id == id && d.state == DownloadState::InProgress)
+                        .map(|d| {
+                            d.state = DownloadState::Paused;
+                            d.clone()
+                        })
+                    {
+                        let view = win.to_incognito_download_view(entry);
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::DownloadProgress { item: view },
+                        );
+                    }
                 }
-                if let Some(updated) = win.cancel_incognito_download(id) {
-                    emit_event(
-                        &win.chrome_webview,
-                        &IpcEvent::DownloadProgress { item: updated },
-                    );
+            } else if let Some(&(_, torrent_id)) = app_state.torrent_map.get(&id) {
+                match app_state.torrent_manager.pause(torrent_id) {
+                    Ok(snap) => {
+                        app_state
+                            .download_telemetry
+                            .insert(id, apply_torrent_snapshot_to_telemetry(&snap));
+                        if let Ok(Some(existing)) = app_state.get_download(id)
+                            && let Ok(updated) = app_state.storage.update_download_progress(
+                                id,
+                                existing.received_bytes,
+                                existing.total_bytes,
+                                DownloadState::Paused,
+                            )
+                        {
+                            let view = app_state.to_download_view(updated);
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::DownloadProgress { item: view },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Failed to pause torrent: {err}"),
+                            },
+                        );
+                    }
                 }
-            } else {
-                if let Some(token) = app_state.take_download_token(id)
-                    && let Err(err) = download_manager::cancel_download(token)
-                {
-                    emit_event(
-                        &win.chrome_webview,
-                        &IpcEvent::ErrorToast {
-                            message: format!("Failed to cancel download: {err}"),
-                        },
-                    );
+            } else if let Some(ctrl) = app_state.mt_controls.get(&id) {
+                ctrl.pause();
+                if let Some(tel) = app_state.download_telemetry.get_mut(&id) {
+                    tel.speed_bytes_per_sec = 0;
                 }
                 if let Ok(Some(existing)) = app_state.get_download(id)
                     && existing.state == DownloadState::InProgress
@@ -1411,12 +2074,194 @@ fn handle_ipc_command(
                         id,
                         existing.received_bytes,
                         existing.total_bytes,
-                        DownloadState::Cancelled,
+                        DownloadState::Paused,
                     )
+                {
+                    let view = app_state.to_download_view(updated);
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::DownloadProgress { item: view },
+                    );
+                }
+            }
+        }
+        IpcCommand::ResumeDownload { id } => {
+            if win.is_incognito {
+                if let Some(&torrent_id) = win.incognito_torrent_ids.get(&id) {
+                    match app_state.torrent_manager.resume(torrent_id) {
+                        Ok(snap) => {
+                            win.incognito_download_telemetry
+                                .insert(id, apply_torrent_snapshot_to_telemetry(&snap));
+                            if let Some(entry) = win
+                                .incognito_downloads
+                                .iter_mut()
+                                .find(|d| d.id == id)
+                                .map(|d| {
+                                    d.state = map_torrent_status(snap.status);
+                                    d.clone()
+                                })
+                            {
+                                let view = win.to_incognito_download_view(entry);
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::DownloadProgress { item: view },
+                                );
+                            }
+                            download_manager::ensure_torrent_poller(
+                                Arc::clone(&app_state.torrent_manager),
+                                proxy.clone(),
+                                Arc::clone(&app_state.torrent_poller_running),
+                            );
+                        }
+                        Err(err) => {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Failed to resume torrent: {err}"),
+                                },
+                            );
+                        }
+                    }
+                } else if let Some(ctrl) = win.incognito_mt_controls.get(&id) {
+                    ctrl.resume();
+                    if let Some(entry) = win
+                        .incognito_downloads
+                        .iter_mut()
+                        .find(|d| d.id == id && d.state == DownloadState::Paused)
+                        .map(|d| {
+                            d.state = DownloadState::InProgress;
+                            d.clone()
+                        })
+                    {
+                        let view = win.to_incognito_download_view(entry);
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::DownloadProgress { item: view },
+                        );
+                    }
+                }
+            } else if let Some(&(_, torrent_id)) = app_state.torrent_map.get(&id) {
+                match app_state.torrent_manager.resume(torrent_id) {
+                    Ok(snap) => {
+                        app_state
+                            .download_telemetry
+                            .insert(id, apply_torrent_snapshot_to_telemetry(&snap));
+                        if let Ok(Some(existing)) = app_state.get_download(id)
+                            && let Ok(updated) = app_state.storage.update_download_progress(
+                                id,
+                                existing.received_bytes,
+                                existing.total_bytes,
+                                map_torrent_status(snap.status),
+                            )
+                        {
+                            let view = app_state.to_download_view(updated);
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::DownloadProgress { item: view },
+                            );
+                        }
+                        download_manager::ensure_torrent_poller(
+                            Arc::clone(&app_state.torrent_manager),
+                            proxy.clone(),
+                            Arc::clone(&app_state.torrent_poller_running),
+                        );
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Failed to resume torrent: {err}"),
+                            },
+                        );
+                    }
+                }
+            } else if let Some(ctrl) = app_state.mt_controls.get(&id) {
+                ctrl.resume();
+                if let Ok(Some(existing)) = app_state.get_download(id)
+                    && existing.state == DownloadState::Paused
+                    && let Ok(updated) = app_state.storage.update_download_progress(
+                        id,
+                        existing.received_bytes,
+                        existing.total_bytes,
+                        DownloadState::InProgress,
+                    )
+                {
+                    let view = app_state.to_download_view(updated);
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::DownloadProgress { item: view },
+                    );
+                }
+            }
+        }
+        IpcCommand::CancelDownload { id } => {
+            if win.is_incognito {
+                if let Some(torrent_id) = win.incognito_torrent_ids.remove(&id) {
+                    let _ = app_state.torrent_manager.cancel(torrent_id);
+                } else if let Some(ctrl) = win.incognito_mt_controls.remove(&id) {
+                    ctrl.cancel();
+                } else if let Some(token) = win.take_incognito_download_token(id)
+                    && let Err(err) = download_manager::cancel_download(token)
                 {
                     emit_event(
                         &win.chrome_webview,
-                        &IpcEvent::DownloadProgress { item: updated },
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to cancel download: {err}"),
+                        },
+                    );
+                }
+                if let Some(tel) = win.incognito_download_telemetry.get_mut(&id) {
+                    tel.speed_bytes_per_sec = 0;
+                    tel.active_threads = 0;
+                    if tel.is_torrent {
+                        tel.peers = Some(0);
+                        tel.seeds = Some(0);
+                    }
+                }
+                if let Some(updated) = win.cancel_incognito_download(id) {
+                    let view = win.to_incognito_download_view(updated);
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::DownloadProgress { item: view },
+                    );
+                }
+            } else {
+                if let Some((_, torrent_id)) = app_state.torrent_map.remove(&id) {
+                    let _ = app_state.torrent_manager.cancel(torrent_id);
+                } else if let Some(ctrl) = app_state.mt_controls.remove(&id) {
+                    ctrl.cancel();
+                } else if let Some(token) = app_state.take_download_token(id)
+                    && let Err(err) = download_manager::cancel_download(token)
+                {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to cancel download: {err}"),
+                        },
+                    );
+                }
+                if let Some(tel) = app_state.download_telemetry.get_mut(&id) {
+                    tel.speed_bytes_per_sec = 0;
+                    tel.active_threads = 0;
+                    if tel.is_torrent {
+                        tel.peers = Some(0);
+                        tel.seeds = Some(0);
+                    }
+                }
+                if let Ok(Some(existing)) = app_state.get_download(id)
+                    && (existing.state == DownloadState::InProgress
+                        || existing.state == DownloadState::Paused)
+                    && let Ok(updated) = app_state.storage.update_download_progress(
+                        id,
+                        existing.received_bytes,
+                        existing.total_bytes,
+                        DownloadState::Cancelled,
+                    )
+                {
+                    let view = app_state.to_download_view(updated);
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::DownloadProgress { item: view },
                     );
                 }
             }
@@ -1435,9 +2280,20 @@ fn handle_ipc_command(
                 Ok(Some(entry))
                     if entry.state == DownloadState::Completed
                         && !entry.save_path.trim().is_empty()
-                        && Path::new(&entry.save_path).is_file() =>
+                        && (Path::new(&entry.save_path).is_file()
+                            || Path::new(&entry.save_path).is_dir()) =>
                 {
-                    if let Err(err) = open_download_file_with_shell(Path::new(&entry.save_path)) {
+                    let path = Path::new(&entry.save_path);
+                    let res = if path.is_dir() {
+                        Command::new("explorer")
+                            .arg(&entry.save_path)
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        open_download_file_with_shell(path)
+                    };
+                    if let Err(err) = res {
                         emit_event(
                             &win.chrome_webview,
                             &IpcEvent::ErrorToast {
@@ -1485,10 +2341,14 @@ fn handle_ipc_command(
             };
             match lookup {
                 Ok(Some(entry)) if !entry.save_path.trim().is_empty() => {
-                    if let Err(err) = Command::new("explorer")
-                        .arg(format!("/select,{}", entry.save_path))
-                        .spawn()
-                    {
+                    let spawn_res = if Path::new(&entry.save_path).is_dir() {
+                        Command::new("explorer").arg(&entry.save_path).spawn()
+                    } else {
+                        Command::new("explorer")
+                            .arg(format!("/select,{}", entry.save_path))
+                            .spawn()
+                    };
+                    if let Err(err) = spawn_res {
                         emit_event(
                             &win.chrome_webview,
                             &IpcEvent::ErrorToast {
@@ -1554,8 +2414,110 @@ fn handle_ipc_command(
                 );
             }
         },
+        IpcCommand::GetTabMedia => {
+            let (tab_id, items) = win.tab_manager.active_tab_media();
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::TabMediaData { tab_id, items },
+            );
+        }
+        IpcCommand::ScanTabDomMedia => {
+            if let Err(err) = win.tab_manager.scan_active_tab_dom_media() {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ErrorToast {
+                        message: format!("Failed to scan page media: {err}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::DownloadMedia {
+            url,
+            filename,
+            referer,
+            is_hls,
+            audio_url,
+        } => {
+            if let Err(err) = start_media_download(
+                window_id, win, app_state, proxy, &url, filename, referer, is_hls, audio_url,
+            ) {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ErrorToast {
+                        message: format!("Failed to start media download: {err}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::DownloadAllImages { items } => {
+            let mut started = 0usize;
+            for item in items.into_iter().take(50) {
+                if start_media_download(
+                    window_id,
+                    win,
+                    app_state,
+                    proxy,
+                    &item.url,
+                    item.filename,
+                    item.referer,
+                    false,
+                    None,
+                )
+                .is_ok()
+                {
+                    started += 1;
+                }
+            }
+            if started == 0 {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ErrorToast {
+                        message: "No valid image URLs to download.".to_string(),
+                    },
+                );
+            }
+        }
+        IpcCommand::ToggleUnlockCopy => {
+            if win.tab_manager.toggle_unlock_copy_active().is_some() {
+                let active_id = win.tab_manager.active_tab_id();
+                win.tab_manager.inject_unlock_copy(active_id);
+                emit_state_update(win, app_state);
+            }
+        }
+        IpcCommand::TranslatePage => {
+            let active_id = win.tab_manager.active_tab_id();
+            let request_id = app_state.next_translate_request_id(active_id);
+            if let Err(err) = win.tab_manager.trigger_page_translate(active_id, &request_id) {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::ErrorToast {
+                        message: format!("Failed to start page translation: {err}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::RestoreOriginalPage => {
+            let active_id = win.tab_manager.active_tab_id();
+            match win.tab_manager.restore_page_translation(active_id) {
+                Ok(true) => emit_state_update(win, app_state),
+                Ok(false) => {}
+                Err(err) => {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::ErrorToast {
+                            message: format!("Failed to restore original page: {err}"),
+                        },
+                    );
+                }
+            }
+        }
         IpcCommand::ToggleAdblock { .. }
         | IpcCommand::SetSearchEngine { .. }
+        | IpcCommand::SetDownloadThreads { .. }
+        | IpcCommand::SetMinImageBytes { .. }
+        | IpcCommand::SetUnlockCopyDefault { .. }
+        | IpcCommand::SetFloatingVideoButton { .. }
+        | IpcCommand::SetTranslateTargetLang { .. }
         | IpcCommand::ShortcutAction { .. }
         | IpcCommand::ReopenClosedTab
         | IpcCommand::NewIncognitoWindow
@@ -1577,7 +2539,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app_state.filters_rule_count = loaded_rule_count;
 
     let mut windows: HashMap<WindowId, BrowserWindowState> = HashMap::new();
-    spawn_browser_window(&event_loop, &proxy, &adblock_engine, &mut windows, false)?;
+    spawn_browser_window(
+        &event_loop,
+        &proxy,
+        &adblock_engine,
+        &mut windows,
+        false,
+        app_state.unlock_copy_default,
+    )?;
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1587,7 +2556,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_id, event, ..
             } => match event {
                 WindowEvent::CloseRequested => {
-                    windows.remove(&window_id);
+                    if let Some(removed_win) = windows.remove(&window_id) {
+                        for (_, torrent_id) in removed_win.incognito_torrent_ids {
+                            let _ = app_state.torrent_manager.cancel(torrent_id);
+                        }
+                    }
                     if windows.is_empty() {
                         *control_flow = ControlFlow::Exit;
                     }
@@ -1703,6 +2676,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
+                    ContentIpcMessage::MediaDetected { item } => {
+                        if let Some(win) = windows.get_mut(&window_id) {
+                            handle_detected_media_items(
+                                window_id,
+                                tab_id,
+                                vec![item],
+                                win,
+                                &app_state,
+                                &proxy,
+                            );
+                        }
+                    }
+                    ContentIpcMessage::DomMediaScanResult { items } => {
+                        if let Some(win) = windows.get_mut(&window_id) {
+                            handle_detected_media_items(
+                                window_id, tab_id, items, win, &app_state, &proxy,
+                            );
+                        }
+                    }
+                    ContentIpcMessage::TranslateSelectionRequest {
+                        text,
+                        rect_x,
+                        rect_y,
+                    } => {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let target_lang = app_state.translate_target_lang.clone();
+                            let bg_proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                let (translated_text, error) =
+                                    match translator::translate_text(&trimmed, &target_lang) {
+                                        Ok(res) => (res, None),
+                                        Err(err) => (String::new(), Some(err)),
+                                    };
+                                let _ = bg_proxy.send_event(UserEvent::SelectionTranslationReady {
+                                    window_id,
+                                    tab_id,
+                                    translated_text,
+                                    rect_x,
+                                    rect_y,
+                                    error,
+                                });
+                            });
+                        }
+                    }
+                    ContentIpcMessage::TranslateBatchRequest { request_id, texts } => {
+                        if texts.is_empty() {
+                            if let Some(win) = windows.get(&window_id) {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::ErrorToast {
+                                        message: "No translatable text found on this page."
+                                            .to_string(),
+                                    },
+                                );
+                            }
+                        } else {
+                            let target_lang = app_state.translate_target_lang.clone();
+                            let bg_proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                let (translations, error) =
+                                    match translator::translate_batch(&texts, &target_lang) {
+                                        Ok(res) => (res, None),
+                                        Err(err) => (Vec::new(), Some(err)),
+                                    };
+                                let _ = bg_proxy.send_event(UserEvent::BatchTranslationReady {
+                                    window_id,
+                                    tab_id,
+                                    request_id,
+                                    translations,
+                                    error,
+                                });
+                            });
+                        }
+                    }
                 },
                 UserEvent::PageLoadStarted {
                     window_id,
@@ -1712,6 +2760,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(win) = windows.get_mut(&window_id) {
                         win.tab_manager.on_page_load_started(tab_id, url);
                         emit_state_update(win, &app_state);
+                        if tab_id == win.tab_manager.active_tab_id() {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::TabMediaData {
+                                    tab_id,
+                                    items: Vec::new(),
+                                },
+                            );
+                        }
                     }
                 }
                 UserEvent::PageLoadFinished {
@@ -1721,6 +2778,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     if let Some(win) = windows.get_mut(&window_id) {
                         win.tab_manager.on_page_load_finished(tab_id, url.clone());
+                        if win.tab_manager.tab(tab_id).is_some_and(|t| t.unlock_copy) {
+                            win.tab_manager.inject_unlock_copy(tab_id);
+                        }
+                        win.tab_manager
+                            .inject_floating_video_button(tab_id, app_state.floating_video_button);
                         win.tab_manager.inject_cosmetic_css(tab_id, &url);
                         win.tab_manager
                             .inject_extensions(tab_id, &url, &app_state.extension_manager);
@@ -1791,7 +2853,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &save_path,
                                 total_bytes,
                             );
-                            emit_event(&win.chrome_webview, &IpcEvent::DownloadProgress { item });
+                            let view = win.to_incognito_download_view(item);
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::DownloadProgress { item: view },
+                            );
                         } else {
                             match app_state.record_download_started(
                                 token,
@@ -1801,9 +2867,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 total_bytes,
                             ) {
                                 Ok(item) => {
+                                    let view = app_state.to_download_view(item);
                                     emit_event(
                                         &win.chrome_webview,
-                                        &IpcEvent::DownloadProgress { item },
+                                        &IpcEvent::DownloadProgress { item: view },
                                     );
                                 }
                                 Err(err) => {
@@ -1820,6 +2887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     total_bytes,
                     state,
                 } => {
+                    let mut auto_torrent_path: Option<String> = None;
                     if let Some(win) = windows.get_mut(&window_id) {
                         if win.is_incognito {
                             if let Some(item) = win.update_incognito_download_progress(
@@ -1828,9 +2896,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 total_bytes,
                                 state,
                             ) {
+                                if state == DownloadState::Completed
+                                    && download_manager::is_torrent_file_path(&item.save_path)
+                                    && Path::new(&item.save_path).is_file()
+                                {
+                                    auto_torrent_path = Some(item.save_path.clone());
+                                }
+                                let view = win.to_incognito_download_view(item);
                                 emit_event(
                                     &win.chrome_webview,
-                                    &IpcEvent::DownloadProgress { item },
+                                    &IpcEvent::DownloadProgress { item: view },
                                 );
                             }
                         } else {
@@ -1841,9 +2916,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state,
                             ) {
                                 Ok(Some(item)) => {
+                                    if state == DownloadState::Completed
+                                        && download_manager::is_torrent_file_path(&item.save_path)
+                                        && Path::new(&item.save_path).is_file()
+                                    {
+                                        auto_torrent_path = Some(item.save_path.clone());
+                                    }
+                                    let view = app_state.to_download_view(item);
                                     emit_event(
                                         &win.chrome_webview,
-                                        &IpcEvent::DownloadProgress { item },
+                                        &IpcEvent::DownloadProgress { item: view },
                                     );
                                 }
                                 Ok(None) => {}
@@ -1851,6 +2933,193 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     eprintln!("Warning: failed to update download progress: {err}");
                                 }
                             }
+                        }
+
+                        if let Some(torrent_path) = auto_torrent_path {
+                            match start_torrent_download(
+                                window_id,
+                                win,
+                                &mut app_state,
+                                &proxy,
+                                &torrent_path,
+                            ) {
+                                Ok(()) => {
+                                    emit_event(
+                                        &win.chrome_webview,
+                                        &IpcEvent::OpenPanel {
+                                            panel: "downloads".to_string(),
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_event(
+                                        &win.chrome_webview,
+                                        &IpcEvent::ErrorToast {
+                                            message: format!("Failed to auto-start torrent: {err}"),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                UserEvent::MediaDetected {
+                    window_id,
+                    tab_id,
+                    item,
+                } => {
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        handle_detected_media_items(
+                            window_id,
+                            tab_id,
+                            vec![item],
+                            win,
+                            &app_state,
+                            &proxy,
+                        );
+                    }
+                }
+                UserEvent::HlsVariantsResolved {
+                    window_id,
+                    tab_id,
+                    url,
+                    variants,
+                } => {
+                    if let Some(win) = windows.get_mut(&window_id)
+                        && win.tab_manager.apply_hls_variants(tab_id, &url, variants)
+                        && tab_id == win.tab_manager.active_tab_id()
+                    {
+                        let (active_id, items) = win.tab_manager.active_tab_media();
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::TabMediaData {
+                                tab_id: active_id,
+                                items,
+                            },
+                        );
+                    }
+                }
+                UserEvent::MultiThreadDownloadProgress {
+                    window_id,
+                    download_id,
+                    received_bytes,
+                    total_bytes,
+                    speed_bytes_per_sec,
+                    active_threads,
+                    state,
+                    save_path,
+                    error,
+                } => {
+                    let is_terminal = matches!(
+                        state,
+                        DownloadState::Completed
+                            | DownloadState::Interrupted
+                            | DownloadState::Cancelled
+                    );
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        if win.is_incognito {
+                            if is_terminal {
+                                win.incognito_mt_controls.remove(&download_id);
+                            }
+                            win.incognito_download_telemetry.insert(
+                                download_id,
+                                DownloadTelemetry {
+                                    speed_bytes_per_sec: if is_terminal {
+                                        0
+                                    } else {
+                                        speed_bytes_per_sec
+                                    },
+                                    active_threads: if is_terminal { 0 } else { active_threads },
+                                    peers: None,
+                                    seeds: None,
+                                    is_torrent: false,
+                                },
+                            );
+                            if let Some(entry) = win
+                                .incognito_downloads
+                                .iter_mut()
+                                .find(|d| d.id == download_id)
+                                .map(|d| {
+                                    if received_bytes > 0 || state == DownloadState::Completed {
+                                        d.received_bytes = received_bytes;
+                                    }
+                                    if total_bytes > 0 || state == DownloadState::Completed {
+                                        d.total_bytes = total_bytes;
+                                    }
+                                    if let Some(ref sp) = save_path {
+                                        d.save_path = sp.clone();
+                                        d.filename = download_manager::derive_filename(sp, &d.url);
+                                    }
+                                    d.state = state;
+                                    d.clone()
+                                })
+                            {
+                                let view = win.to_incognito_download_view(entry);
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::DownloadProgress { item: view },
+                                );
+                            }
+                        } else {
+                            if is_terminal {
+                                app_state.mt_controls.remove(&download_id);
+                            }
+                            app_state.download_telemetry.insert(
+                                download_id,
+                                DownloadTelemetry {
+                                    speed_bytes_per_sec: if is_terminal {
+                                        0
+                                    } else {
+                                        speed_bytes_per_sec
+                                    },
+                                    active_threads: if is_terminal { 0 } else { active_threads },
+                                    peers: None,
+                                    seeds: None,
+                                    is_torrent: false,
+                                },
+                            );
+                            if let Ok(Some(existing)) = app_state.get_download(download_id) {
+                                let eff_received = if received_bytes > 0
+                                    || state == DownloadState::Completed
+                                {
+                                    received_bytes
+                                } else {
+                                    existing.received_bytes
+                                };
+                                let eff_total = if total_bytes > 0
+                                    || state == DownloadState::Completed
+                                {
+                                    total_bytes
+                                } else {
+                                    existing.total_bytes
+                                };
+                                if let Some(ref sp) = save_path {
+                                    let fname =
+                                        download_manager::derive_filename(sp, &existing.url);
+                                    let _ =
+                                        app_state.storage.update_download_path(download_id, &fname, sp);
+                                }
+                                if let Ok(updated) = app_state.storage.update_download_progress(
+                                    download_id,
+                                    eff_received,
+                                    eff_total,
+                                    state,
+                                ) {
+                                    let view = app_state.to_download_view(updated);
+                                    emit_event(
+                                        &win.chrome_webview,
+                                        &IpcEvent::DownloadProgress { item: view },
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(err_msg) = error {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Download failed: {err_msg}"),
+                                },
+                            );
                         }
                     }
                 }
@@ -1876,6 +3145,288 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     );
                     broadcast_state_updates(&windows, &app_state);
+                }
+                UserEvent::ContextTranslateSelection { window_id, tab_id } => {
+                    if let Some(win) = windows.get(&window_id)
+                        && let Err(err) = win.tab_manager.trigger_selection_translate(tab_id)
+                    {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Selection translate failed: {err}"),
+                            },
+                        );
+                    }
+                }
+                UserEvent::ContextTranslatePage { window_id, tab_id } => {
+                    let request_id = app_state.next_translate_request_id(tab_id);
+                    if let Some(win) = windows.get(&window_id)
+                        && let Err(err) =
+                            win.tab_manager.trigger_page_translate(tab_id, &request_id)
+                    {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::ErrorToast {
+                                message: format!("Page translate failed: {err}"),
+                            },
+                        );
+                    }
+                }
+                UserEvent::ContextRestoreTranslation { window_id, tab_id } => {
+                    if let Some(win) = windows.get(&window_id) {
+                        match win.tab_manager.restore_page_translation(tab_id) {
+                            Ok(true) => emit_state_update(win, &app_state),
+                            Ok(false) => {}
+                            Err(err) => emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Restore original page failed: {err}"),
+                                },
+                            ),
+                        }
+                    }
+                }
+                UserEvent::SelectionTranslationReady {
+                    window_id,
+                    tab_id,
+                    translated_text,
+                    rect_x,
+                    rect_y,
+                    error,
+                } => {
+                    if let Some(win) = windows.get(&window_id) {
+                        if let Some(err) = error {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Translation failed: {err}"),
+                                },
+                            );
+                        } else if let Err(err) = win.tab_manager.show_selection_translation_popup(
+                            tab_id,
+                            &translated_text,
+                            rect_x,
+                            rect_y,
+                        ) {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Failed to show translation popup: {err}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                UserEvent::BatchTranslationReady {
+                    window_id,
+                    tab_id,
+                    request_id,
+                    translations,
+                    error,
+                } => {
+                    if let Some(win) = windows.get(&window_id) {
+                        if let Some(err) = error {
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::ErrorToast {
+                                    message: format!("Page translation failed: {err}"),
+                                },
+                            );
+                        } else {
+                            match win.tab_manager.apply_page_translation(
+                                tab_id,
+                                &request_id,
+                                &translations,
+                            ) {
+                                Ok(true) => emit_state_update(win, &app_state),
+                                Ok(false) => {}
+                                Err(err) => emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::ErrorToast {
+                                        message: format!(
+                                            "Failed to apply page translation: {err}"
+                                        ),
+                                    },
+                                ),
+                            }
+                        }
+                    }
+                }
+                UserEvent::MagnetLinkRequested { window_id, uri } => {
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        match start_torrent_download(window_id, win, &mut app_state, &proxy, &uri) {
+                            Ok(()) => {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::OpenPanel {
+                                        panel: "downloads".to_string(),
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::ErrorToast {
+                                        message: format!("Invalid magnet link: {err}"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                UserEvent::TorrentProgressTick => {
+                    // 1. Update persistent (non-incognito) torrents
+                    let normal_ids: Vec<(i64, WindowId, u64)> = app_state
+                        .torrent_map
+                        .iter()
+                        .map(|(&dl_id, &(win_id, tid))| (dl_id, win_id, tid))
+                        .collect();
+                    for (dl_id, win_id, tid) in normal_ids {
+                        let Some(snap) = app_state.torrent_manager.snapshot(tid) else {
+                            app_state.torrent_map.remove(&dl_id);
+                            continue;
+                        };
+                        let new_state = map_torrent_status(snap.status);
+                        let is_terminal = matches!(
+                            snap.status,
+                            TorrentStatus::Completed | TorrentStatus::Cancelled | TorrentStatus::Error
+                        );
+                        let new_tel = apply_torrent_snapshot_to_telemetry(&snap);
+                        let save_path_str = snap.save_path.to_string_lossy().to_string();
+                        let received_i64 = snap.downloaded_bytes.min(i64::MAX as u64) as i64;
+                        let total_i64 = snap.total_bytes.min(i64::MAX as u64) as i64;
+
+                        if let Ok(Some(existing)) = app_state.get_download(dl_id) {
+                            let prev_tel = app_state.download_telemetry.get(&dl_id).cloned();
+                            let changed = existing.received_bytes != received_i64
+                                || existing.total_bytes != total_i64
+                                || existing.state != new_state
+                                || existing.filename != snap.name
+                                || existing.save_path != save_path_str
+                                || prev_tel.as_ref().map(|t| (t.speed_bytes_per_sec, t.peers, t.seeds))
+                                    != Some((new_tel.speed_bytes_per_sec, new_tel.peers, new_tel.seeds));
+
+                            app_state.download_telemetry.insert(dl_id, new_tel);
+                            if existing.filename != snap.name || existing.save_path != save_path_str
+                            {
+                                let _ = app_state.storage.update_download_path(
+                                    dl_id,
+                                    &snap.name,
+                                    &save_path_str,
+                                );
+                            }
+                            if let Ok(updated) = app_state.storage.update_download_progress(
+                                dl_id,
+                                received_i64,
+                                total_i64,
+                                new_state,
+                            ) && changed
+                                && let Some(win) = windows.get(&win_id)
+                            {
+                                let view = app_state.to_download_view(updated);
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::DownloadProgress { item: view },
+                                );
+                            }
+                        }
+
+                        if is_terminal {
+                            app_state.torrent_map.remove(&dl_id);
+                            if let Some(err_msg) = snap.error
+                                && let Some(win) = windows.get(&win_id)
+                            {
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::ErrorToast {
+                                        message: format!("Torrent error: {err_msg}"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // 2. Update incognito (in-memory only) torrents
+                    for win in windows.values_mut() {
+                        if !win.is_incognito || win.incognito_torrent_ids.is_empty() {
+                            continue;
+                        }
+                        let inc_ids: Vec<(i64, u64)> = win
+                            .incognito_torrent_ids
+                            .iter()
+                            .map(|(&dl_id, &tid)| (dl_id, tid))
+                            .collect();
+                        for (dl_id, tid) in inc_ids {
+                            let Some(snap) = app_state.torrent_manager.snapshot(tid) else {
+                                win.incognito_torrent_ids.remove(&dl_id);
+                                continue;
+                            };
+                            let new_state = map_torrent_status(snap.status);
+                            let is_terminal = matches!(
+                                snap.status,
+                                TorrentStatus::Completed
+                                    | TorrentStatus::Cancelled
+                                    | TorrentStatus::Error
+                            );
+                            let new_tel = apply_torrent_snapshot_to_telemetry(&snap);
+                            let save_path_str = snap.save_path.to_string_lossy().to_string();
+                            let received_i64 = snap.downloaded_bytes.min(i64::MAX as u64) as i64;
+                            let total_i64 = snap.total_bytes.min(i64::MAX as u64) as i64;
+
+                            let prev_tel = win.incognito_download_telemetry.get(&dl_id).cloned();
+                            win.incognito_download_telemetry.insert(dl_id, new_tel.clone());
+
+                            let mut changed = prev_tel
+                                .as_ref()
+                                .map(|t| (t.speed_bytes_per_sec, t.peers, t.seeds))
+                                != Some((
+                                    new_tel.speed_bytes_per_sec,
+                                    new_tel.peers,
+                                    new_tel.seeds,
+                                ));
+
+                            if let Some(entry) = win
+                                .incognito_downloads
+                                .iter_mut()
+                                .find(|d| d.id == dl_id)
+                                .map(|d| {
+                                    if d.received_bytes != received_i64
+                                        || d.total_bytes != total_i64
+                                        || d.state != new_state
+                                        || d.filename != snap.name
+                                        || d.save_path != save_path_str
+                                    {
+                                        changed = true;
+                                    }
+                                    d.received_bytes = received_i64;
+                                    d.total_bytes = total_i64;
+                                    d.state = new_state;
+                                    d.filename = snap.name.clone();
+                                    d.save_path = save_path_str.clone();
+                                    d.clone()
+                                })
+                                && changed
+                            {
+                                let view = win.to_incognito_download_view(entry);
+                                emit_event(
+                                    &win.chrome_webview,
+                                    &IpcEvent::DownloadProgress { item: view },
+                                );
+                            }
+
+                            if is_terminal {
+                                win.incognito_torrent_ids.remove(&dl_id);
+                                if let Some(err_msg) = snap.error {
+                                    emit_event(
+                                        &win.chrome_webview,
+                                        &IpcEvent::ErrorToast {
+                                            message: format!("Torrent error: {err_msg}"),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             },
             _ => {}
@@ -1909,6 +3460,9 @@ mod tests {
             storage
                 .set_default_search_engine(SearchEngineId::Brave)
                 .expect("set search engine");
+            storage
+                .set_translate_target_lang("ja")
+                .expect("set translate target lang");
         }
 
         let engine = AdblockEngine::new();
@@ -1921,8 +3475,91 @@ mod tests {
         assert!(!state.adblock_enabled);
         assert!(!engine.is_enabled());
         assert_eq!(state.search_engine, SearchEngineId::Brave);
+        assert_eq!(state.translate_target_lang, "ja");
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn v3_settings_persist_across_storage_reopen_and_app_state_init() {
+        let db_path = temp_db_path("v3_app_state");
+        {
+            let storage = Storage::open(&db_path).expect("open db");
+            let engine = AdblockEngine::new();
+            let mut state = AppState::new(storage, &engine);
+
+            // Defaults on fresh DB
+            assert_eq!(state.download_threads, 8);
+            assert_eq!(state.min_image_bytes, 4096);
+            assert!(!state.unlock_copy_default);
+            assert!(state.floating_video_button);
+            assert_eq!(state.translate_target_lang, "vi");
+
+            // Update all 5 v3 settings, including out-of-range clamping
+            state.set_download_threads(99).expect("clamp high threads");
+            assert_eq!(state.download_threads, 16);
+            state.set_download_threads(0).expect("clamp low threads");
+            assert_eq!(state.download_threads, 1);
+            state.set_download_threads(12).expect("set threads 12");
+
+            state
+                .set_min_image_bytes(99_999_999)
+                .expect("clamp high image bytes");
+            assert_eq!(state.min_image_bytes, 10_485_760);
+            state
+                .set_min_image_bytes(32_768)
+                .expect("set image bytes 32KB");
+
+            state
+                .set_unlock_copy_default(true)
+                .expect("enable unlock_copy_default");
+            state
+                .set_floating_video_button(false)
+                .expect("disable floating_video_button");
+            state
+                .set_translate_target_lang("zh-CN")
+                .expect("set translate lang");
+        }
+
+        let reopened = Storage::open(&db_path).expect("reopen db");
+        let engine = AdblockEngine::new();
+        let reloaded = AppState::new(reopened, &engine);
+        assert_eq!(reloaded.download_threads, 12);
+        assert_eq!(reloaded.min_image_bytes, 32_768);
+        assert!(reloaded.unlock_copy_default);
+        assert!(!reloaded.floating_video_button);
+        assert_eq!(reloaded.translate_target_lang, "zh-CN");
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn v3_security_validation_blocks_unsafe_torrent_paths_and_media_schemes() {
+        // Non-.torrent local files must be rejected even if they exist on disk.
+        let non_torrent_path = temp_db_path("not_a_torrent");
+        std::fs::write(&non_torrent_path, b"dummy").expect("write dummy file");
+        let path_str = non_torrent_path.to_string_lossy().to_string();
+        assert!(validate_local_torrent_file(&path_str).is_err());
+        let _ = std::fs::remove_file(&non_torrent_path);
+
+        // Missing .torrent file must be rejected.
+        assert!(validate_local_torrent_file("C:\\nonexistent\\missing.torrent").is_err());
+
+        // Floating video button script strictly passes boolean literal.
+        assert_eq!(
+            tab_manager::build_floating_video_button_script(false),
+            "if (typeof window.__browserRustSetFloatingVideoBtn === 'function') { window.__browserRustSetFloatingVideoBtn(false); }"
+        );
+
+        // Dangerous schemes rejected before download or media tracking.
+        for bad_url in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "--output=/tmp/pwn",
+        ] {
+            assert!(validate_http_url(bad_url).is_err());
+        }
     }
 
     #[test]

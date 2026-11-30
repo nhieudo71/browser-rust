@@ -1,0 +1,14 @@
+[package]
+name = "torrent-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+librqbit = { version = "9.1", default-features = false, features = ["default-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
