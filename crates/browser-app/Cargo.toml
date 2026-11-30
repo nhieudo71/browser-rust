@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 adblock-core = { path = "../adblock-core" }
+ai-core = { path = "../ai-core" }
 downloader-core = { path = "../downloader-core" }
 extensions = { path = "../extensions" }
 storage = { path = "../storage" }

@@ -100,6 +100,62 @@ pub fn is_supported_translate_lang(lang: &str) -> bool {
     SUPPORTED_TRANSLATE_LANGS.contains(&lang)
 }
 
+/// Default BYOK AI provider identifier.
+pub const DEFAULT_AI_PROVIDER: &str = "gemini";
+
+/// Supported BYOK AI provider identifiers in display order.
+pub const SUPPORTED_AI_PROVIDERS: &[&str] = &["gemini", "claude", "agnes", "openai"];
+
+/// Returns `true` if `provider` is in the supported BYOK AI provider allowlist.
+pub fn is_supported_ai_provider(provider: &str) -> bool {
+    SUPPORTED_AI_PROVIDERS.contains(&provider)
+}
+
+/// Returns the default upstream API base URL for a supported BYOK AI provider.
+pub fn default_ai_provider_base_url(provider: &str) -> &'static str {
+    match provider {
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "claude" => "https://api.anthropic.com/v1",
+        "agnes" => "https://apihub.agnes-ai.com/v1",
+        "openai" => "https://api.openai.com/v1",
+        _ => "",
+    }
+}
+
+/// Masks a secret API key so raw secret material is never exposed to the UI.
+///
+/// Examples:
+/// - `""` -> `""`
+/// - `"abcd"` -> `"••••"`
+/// - `"12345678"` -> `"••••5678"`
+/// - `"sk-1234567890abcd"` -> `"sk-••••abcd"`
+pub fn mask_secret_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    if len <= 4 {
+        return "••••".to_string();
+    }
+
+    let last4: String = chars[len - 4..].iter().collect();
+    if len <= 8 {
+        return format!("••••{last4}");
+    }
+
+    const KNOWN_PREFIXES: [&str; 5] = ["sk-ant-", "sk-proj-", "sk-", "AIza", "ag-"];
+    let prefix = KNOWN_PREFIXES
+        .iter()
+        .find(|p| trimmed.starts_with(**p) && p.chars().count() + 4 < len)
+        .map(|p| (*p).to_string())
+        .unwrap_or_else(|| chars[..3].iter().collect());
+
+    format!("{prefix}••••{last4}")
+}
+
 /// Persisted browser settings loaded from the `settings` table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserSettings {
@@ -112,6 +168,7 @@ pub struct BrowserSettings {
     pub unlock_copy_default: bool,
     pub floating_video_button: bool,
     pub translate_target_lang: String,
+    pub active_ai_provider: String,
 }
 
 impl Default for BrowserSettings {
@@ -126,6 +183,7 @@ impl Default for BrowserSettings {
             unlock_copy_default: false,
             floating_video_button: true,
             translate_target_lang: DEFAULT_TRANSLATE_TARGET_LANG.to_string(),
+            active_ai_provider: DEFAULT_AI_PROVIDER.to_string(),
         }
     }
 }
@@ -236,4 +294,59 @@ pub struct ExtensionRecord {
     pub enabled: bool,
     pub has_popup: bool,
     pub installed_at: i64,
+}
+
+/// UI-safe BYOK AI provider configuration (never contains plaintext or ciphertext API keys).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiProviderPublicConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub masked_key: String,
+    pub has_key: bool,
+    pub selected_model: String,
+    pub updated_at: String,
+}
+
+/// Backend-only decrypted BYOK AI provider configuration.
+///
+/// Intentionally does NOT implement `serde::Serialize` and redacts `api_key` in `Debug`
+/// so decrypted secret material cannot be accidentally serialized to IPC or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiProviderSecretConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub selected_model: String,
+}
+
+impl fmt::Debug for AiProviderSecretConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiProviderSecretConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("selected_model", &self.selected_model)
+            .finish()
+    }
+}
+
+/// A persisted AI chat conversation record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiConversationRecord {
+    pub id: i64,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A persisted AI chat message record belonging to an `AiConversationRecord`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiMessageRecord {
+    pub id: i64,
+    pub conversation_id: i64,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
 }

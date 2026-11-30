@@ -1,5 +1,9 @@
+use ai_core::DiscoveredModel;
 use serde::{Deserialize, Serialize};
-use storage::{Bookmark, DownloadEntry, ExtensionRecord, HistoryEntry, SearchEngineId};
+use storage::{
+    AiConversationRecord, AiMessageRecord, AiProviderPublicConfig, Bookmark, DownloadEntry,
+    ExtensionRecord, HistoryEntry, SearchEngineId,
+};
 use url::Url;
 
 use crate::media_sniffer::MediaItem;
@@ -103,6 +107,7 @@ pub enum ShortcutActionId {
     ToggleFullscreen,
     OpenDevTools,
     NewIncognitoWindow,
+    ToggleAiPanel,
 }
 
 /// Commands sent from the Top Chrome UI (`ui/chrome/app.js`) to the Rust core.
@@ -188,6 +193,47 @@ pub enum IpcCommand {
     },
     TranslatePage,
     RestoreOriginalPage,
+    AiSendMessage {
+        #[serde(default)]
+        conversation_id: Option<i64>,
+        prompt: String,
+        #[serde(default)]
+        include_page_context: bool,
+    },
+    AiStopStream,
+    AiListConversations,
+    AiSelectConversation {
+        id: i64,
+    },
+    AiNewConversation,
+    AiDeleteConversation {
+        id: i64,
+    },
+    AiSearch {
+        query: String,
+    },
+    AiGetProvidersState,
+    AiSaveProviderConfig {
+        provider: String,
+        base_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
+        model: String,
+        #[serde(default)]
+        set_active: bool,
+    },
+    AiClearProviderKey {
+        provider: String,
+    },
+    AiDiscoverModels {
+        provider: String,
+        base_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
+    },
+    AiSetActiveProvider {
+        provider: String,
+    },
 }
 
 /// Restricted messages sent from Content WebViews to the Rust core.
@@ -222,6 +268,12 @@ pub enum ContentIpcMessage {
     TranslateBatchRequest {
         request_id: String,
         texts: Vec<String>,
+    },
+    PageContextExtracted {
+        request_id: String,
+        title: String,
+        url: String,
+        text: String,
     },
 }
 
@@ -265,6 +317,8 @@ pub struct BrowserStatePayload {
     pub unlock_copy_default: bool,
     pub floating_video_button: bool,
     pub translate_target_lang: String,
+    pub active_ai_provider: String,
+    pub active_ai_model: String,
 }
 
 /// Events pushed from the Rust core to the Top Chrome UI.
@@ -295,6 +349,38 @@ pub enum IpcEvent {
     TabMediaData {
         tab_id: u64,
         items: Vec<MediaItem>,
+    },
+    AiConversationsUpdated {
+        active_id: Option<i64>,
+        conversations: Vec<AiConversationRecord>,
+    },
+    AiMessagesLoaded {
+        conversation_id: i64,
+        messages: Vec<AiMessageRecord>,
+    },
+    AiStreamChunk {
+        conversation_id: i64,
+        delta: String,
+    },
+    AiStreamDone {
+        conversation_id: i64,
+        full_text: String,
+    },
+    AiStreamError {
+        conversation_id: Option<i64>,
+        error: String,
+    },
+    AiPanelOpened {
+        prefill: Option<String>,
+    },
+    AiProvidersState {
+        active_provider: String,
+        providers: Vec<AiProviderPublicConfig>,
+    },
+    AiModelsDiscovered {
+        provider: String,
+        models: Vec<DiscoveredModel>,
+        error: Option<String>,
     },
 }
 
@@ -515,6 +601,45 @@ mod tests {
                 r#"{"type":"RestoreOriginalPage"}"#,
                 IpcCommand::RestoreOriginalPage,
             ),
+            (
+                r#"{"type":"AiSendMessage","payload":{"conversation_id":7,"prompt":"Summarize this","include_page_context":true}}"#,
+                IpcCommand::AiSendMessage {
+                    conversation_id: Some(7),
+                    prompt: "Summarize this".to_string(),
+                    include_page_context: true,
+                },
+            ),
+            (
+                r#"{"type":"AiSendMessage","payload":{"prompt":"Hello"}}"#,
+                IpcCommand::AiSendMessage {
+                    conversation_id: None,
+                    prompt: "Hello".to_string(),
+                    include_page_context: false,
+                },
+            ),
+            (r#"{"type":"AiStopStream"}"#, IpcCommand::AiStopStream),
+            (
+                r#"{"type":"AiListConversations"}"#,
+                IpcCommand::AiListConversations,
+            ),
+            (
+                r#"{"type":"AiSelectConversation","payload":{"id":12}}"#,
+                IpcCommand::AiSelectConversation { id: 12 },
+            ),
+            (
+                r#"{"type":"AiNewConversation"}"#,
+                IpcCommand::AiNewConversation,
+            ),
+            (
+                r#"{"type":"AiDeleteConversation","payload":{"id":12}}"#,
+                IpcCommand::AiDeleteConversation { id: 12 },
+            ),
+            (
+                r#"{"type":"AiSearch","payload":{"query":"rust async"}}"#,
+                IpcCommand::AiSearch {
+                    query: "rust async".to_string(),
+                },
+            ),
         ];
 
         for (raw_json, expected) in cases {
@@ -565,6 +690,8 @@ mod tests {
             unlock_copy_default: false,
             floating_video_button: true,
             translate_target_lang: "vi".to_string(),
+            active_ai_provider: "gemini".to_string(),
+            active_ai_model: "gemini-2.5-flash".to_string(),
         });
 
         let bookmarks_event = IpcEvent::BookmarksData {
@@ -719,6 +846,7 @@ mod tests {
             ("toggle_fullscreen", ShortcutActionId::ToggleFullscreen),
             ("open_dev_tools", ShortcutActionId::OpenDevTools),
             ("new_incognito_window", ShortcutActionId::NewIncognitoWindow),
+            ("toggle_ai_panel", ShortcutActionId::ToggleAiPanel),
         ];
 
         for (wire, action) in actions {
@@ -955,5 +1083,184 @@ mod tests {
                 "ContentIpcMessage must reject privileged command: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn ai_events_and_page_context_round_trip_and_content_ipc_rejects_ai_commands() {
+        let ai_events = vec![
+            IpcEvent::AiConversationsUpdated {
+                active_id: Some(3),
+                conversations: vec![AiConversationRecord {
+                    id: 3,
+                    title: "Rust tips".to_string(),
+                    provider: "gemini".to_string(),
+                    model: "gemini-2.5-flash".to_string(),
+                    created_at: "1700000000".to_string(),
+                    updated_at: "1700000005".to_string(),
+                }],
+            },
+            IpcEvent::AiMessagesLoaded {
+                conversation_id: 3,
+                messages: vec![AiMessageRecord {
+                    id: 1,
+                    conversation_id: 3,
+                    role: "user".to_string(),
+                    content: "Hello".to_string(),
+                    created_at: "1700000001".to_string(),
+                }],
+            },
+            IpcEvent::AiStreamChunk {
+                conversation_id: 3,
+                delta: "Xin chào".to_string(),
+            },
+            IpcEvent::AiStreamDone {
+                conversation_id: 3,
+                full_text: "Xin chào!".to_string(),
+            },
+            IpcEvent::AiStreamError {
+                conversation_id: Some(3),
+                error: "Missing API key".to_string(),
+            },
+            IpcEvent::AiPanelOpened {
+                prefill: Some("Summarize".to_string()),
+            },
+        ];
+
+        for event in ai_events {
+            let json = serde_json::to_string(&event).expect("serialize AI event");
+            let decoded: IpcEvent = serde_json::from_str(&json).expect("deserialize AI event");
+            assert_eq!(decoded, event);
+        }
+
+        let ctx_raw = r#"{"type":"PageContextExtracted","payload":{"request_id":"nonce_123","title":"Rust","url":"https://www.rust-lang.org/","text":"A language empowering everyone"}}"#;
+        let ctx_parsed: ContentIpcMessage =
+            serde_json::from_str(ctx_raw).expect("parse PageContextExtracted");
+        assert_eq!(
+            ctx_parsed,
+            ContentIpcMessage::PageContextExtracted {
+                request_id: "nonce_123".to_string(),
+                title: "Rust".to_string(),
+                url: "https://www.rust-lang.org/".to_string(),
+                text: "A language empowering everyone".to_string(),
+            }
+        );
+
+        let privileged_ai_payloads = [
+            r#"{"type":"AiSendMessage","payload":{"conversation_id":1,"prompt":"pwn","include_page_context":true}}"#,
+            r#"{"type":"AiStopStream"}"#,
+            r#"{"type":"AiListConversations"}"#,
+            r#"{"type":"AiSelectConversation","payload":{"id":1}}"#,
+            r#"{"type":"AiNewConversation"}"#,
+            r#"{"type":"AiDeleteConversation","payload":{"id":1}}"#,
+            r#"{"type":"AiSearch","payload":{"query":"leak key"}}"#,
+            r#"{"type":"AiGetConfig"}"#,
+            r#"{"type":"AiGetProvidersState"}"#,
+            r#"{"type":"AiSaveProviderConfig","payload":{"provider":"openai","base_url":"https://api.openai.com/v1","api_key":"sk-123","model":"gpt-4o","set_active":true}}"#,
+            r#"{"type":"AiClearProviderKey","payload":{"provider":"openai"}}"#,
+            r#"{"type":"AiDiscoverModels","payload":{"provider":"openai","base_url":"https://api.openai.com/v1","api_key":"sk-123"}}"#,
+            r#"{"type":"AiSetActiveProvider","payload":{"provider":"claude"}}"#,
+        ];
+
+        for raw in privileged_ai_payloads {
+            assert!(
+                serde_json::from_str::<ContentIpcMessage>(raw).is_err(),
+                "ContentIpcMessage must reject privileged AI command: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn byok_settings_ipc_commands_and_events_round_trip_and_never_expose_raw_keys() {
+        let cmd_cases = [
+            (
+                r#"{"type":"AiGetProvidersState"}"#,
+                IpcCommand::AiGetProvidersState,
+            ),
+            (
+                r#"{"type":"AiSaveProviderConfig","payload":{"provider":"agnes","base_url":"https://custom.agnes.proxy/v1","api_key":"ag-secret-1234","model":"agnes-chat","set_active":true}}"#,
+                IpcCommand::AiSaveProviderConfig {
+                    provider: "agnes".to_string(),
+                    base_url: "https://custom.agnes.proxy/v1".to_string(),
+                    api_key: Some("ag-secret-1234".to_string()),
+                    model: "agnes-chat".to_string(),
+                    set_active: true,
+                },
+            ),
+            (
+                r#"{"type":"AiSaveProviderConfig","payload":{"provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o"}}"#,
+                IpcCommand::AiSaveProviderConfig {
+                    provider: "openai".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    api_key: None,
+                    model: "gpt-4o".to_string(),
+                    set_active: false,
+                },
+            ),
+            (
+                r#"{"type":"AiClearProviderKey","payload":{"provider":"claude"}}"#,
+                IpcCommand::AiClearProviderKey {
+                    provider: "claude".to_string(),
+                },
+            ),
+            (
+                r#"{"type":"AiDiscoverModels","payload":{"provider":"gemini","base_url":"https://generativelanguage.googleapis.com/v1beta","api_key":null}}"#,
+                IpcCommand::AiDiscoverModels {
+                    provider: "gemini".to_string(),
+                    base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                    api_key: None,
+                },
+            ),
+            (
+                r#"{"type":"AiSetActiveProvider","payload":{"provider":"openai"}}"#,
+                IpcCommand::AiSetActiveProvider {
+                    provider: "openai".to_string(),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cmd_cases {
+            let parsed: IpcCommand = serde_json::from_str(raw).expect("parse BYOK IpcCommand");
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&parsed).expect("serialize BYOK IpcCommand");
+            let reparsed: IpcCommand =
+                serde_json::from_str(&encoded).expect("reparse BYOK IpcCommand");
+            assert_eq!(reparsed, expected);
+        }
+
+        let providers_state = IpcEvent::AiProvidersState {
+            active_provider: "openai".to_string(),
+            providers: vec![AiProviderPublicConfig {
+                provider: "openai".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                masked_key: "sk-••••abcd".to_string(),
+                has_key: true,
+                selected_model: "gpt-4o".to_string(),
+                updated_at: "1700000000".to_string(),
+            }],
+        };
+        let providers_json =
+            serde_json::to_string(&providers_state).expect("serialize AiProvidersState");
+        assert!(providers_json.contains("\"masked_key\":\"sk-••••abcd\""));
+        assert!(!providers_json.contains("\"api_key\""));
+        assert!(!providers_json.contains("\"api_key_enc\""));
+        let decoded_providers: IpcEvent =
+            serde_json::from_str(&providers_json).expect("deserialize AiProvidersState");
+        assert_eq!(decoded_providers, providers_state);
+
+        let discovered_event = IpcEvent::AiModelsDiscovered {
+            provider: "openai".to_string(),
+            models: vec![DiscoveredModel {
+                id: "gpt-4o".to_string(),
+                display_name: "gpt-4o".to_string(),
+                provider: ai_core::AiProviderKind::OpenAi,
+            }],
+            error: None,
+        };
+        let discovered_json =
+            serde_json::to_string(&discovered_event).expect("serialize AiModelsDiscovered");
+        assert!(!discovered_json.contains("\"api_key\""));
+        let decoded_discovered: IpcEvent =
+            serde_json::from_str(&discovered_json).expect("deserialize AiModelsDiscovered");
+        assert_eq!(decoded_discovered, discovered_event);
     }
 }

@@ -94,6 +94,20 @@
         />
         <div class="omnibox-actions">
           <button
+            id="btn-omnibox-ai"
+            class="omnibox-ai-btn"
+            type="button"
+            title="Ask AI (? or @ai)"
+            aria-label="Ask AI"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path
+                d="M8 1.4l1.25 3.45L12.7 6.1 9.25 7.35 8 10.8 6.75 7.35 3.3 6.1l3.45-1.25L8 1.4zM12.5 10.2l.65 1.75 1.75.65-1.75.65-.65 1.75-.65-1.75-1.75-.65 1.75-.65.65-1.75z"
+                fill="currentColor"
+              />
+            </svg>
+          </button>
+          <button
             id="btn-zoom-pill"
             class="omnibox-zoom-pill hidden"
             type="button"
@@ -245,6 +259,22 @@
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4" />
             <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </button>
+        <button
+          id="btn-panel-ai"
+          class="icon-btn ai-toolbar-btn"
+          type="button"
+          title="AI Assistant (Ctrl+Shift+A)"
+          aria-label="AI Assistant"
+          aria-expanded="false"
+          aria-controls="chrome-drawer"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path
+              d="M8 1.4l1.25 3.45L12.7 6.1 9.25 7.35 8 10.8 6.75 7.35 3.3 6.1l3.45-1.25L8 1.4zM12.5 10.2l.65 1.75 1.75.65-1.75.65-.65 1.75-.65-1.75-1.75-.65 1.75-.65.65-1.75z"
+              fill="currentColor"
+            />
           </svg>
         </button>
       </div>
@@ -605,6 +635,165 @@
               </button>
             </div>
             <div id="settings-filter-status" class="setting-filter-status hidden" aria-live="polite"></div>
+          </div>
+
+          <div id="setting-ai-section" class="setting-row setting-row-stack setting-ai-section">
+            <div class="setting-row-top">
+              <div class="setting-info">
+                <div class="setting-ai-title-row">
+                  <div class="setting-label">AI Assistant (BYOK)</div>
+                  <span id="setting-ai-status-badge" class="ai-key-status-badge is-unconfigured">
+                    Chưa có Key
+                  </span>
+                </div>
+                <div class="setting-desc">
+                  API Key được mã hóa cục bộ bằng Windows DPAPI. UI chỉ hiển thị khóa che dấu (masked).
+                </div>
+              </div>
+              <button id="btn-ai-save-config" class="ai-send-btn" type="button">
+                Save AI Config
+              </button>
+            </div>
+
+            <div class="setting-ai-grid">
+              <label class="setting-ai-field">
+                <span class="setting-ai-field-label">Provider</span>
+                <select id="setting-ai-provider" class="setting-select setting-ai-select" aria-label="AI Provider">
+                  <option value="gemini">Gemini</option>
+                  <option value="claude">Claude</option>
+                  <option value="agnes">Agnes</option>
+                  <option value="openai">OpenAI</option>
+                </select>
+              </label>
+
+              <div class="setting-ai-field">
+                <span class="setting-ai-field-label">Base URL</span>
+                <div class="setting-ai-inline-row">
+                  <input
+                    id="setting-ai-base-url"
+                    class="drawer-search-input setting-ai-input"
+                    type="url"
+                    spellcheck="false"
+                    placeholder="https://generativelanguage.googleapis.com/v1beta"
+                    aria-label="AI Base URL"
+                  />
+                  <button id="btn-ai-reset-url" class="btn-secondary" type="button">
+                    Reset Default
+                  </button>
+                </div>
+                <div id="setting-ai-url-error" class="setting-ai-inline-error hidden" role="alert"></div>
+              </div>
+
+              <div class="setting-ai-field">
+                <div class="setting-ai-label-row">
+                  <span class="setting-ai-field-label">API Key (BYOK)</span>
+                  <span id="setting-ai-key-hint" class="setting-ai-key-hint">Chưa lưu key</span>
+                </div>
+                <div class="setting-ai-inline-row">
+                  <input
+                    id="setting-ai-api-key"
+                    class="drawer-search-input setting-ai-input"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Nhập API Key mới (hoặc để trống để giữ key đã lưu)"
+                    aria-label="AI API Key (BYOK)"
+                  />
+                  <button id="btn-ai-clear-key" class="btn-secondary btn-danger-text" type="button">
+                    Clear Key
+                  </button>
+                </div>
+              </div>
+
+              <div class="setting-ai-field">
+                <div class="setting-ai-label-row">
+                  <span class="setting-ai-field-label">Model</span>
+                  <span id="setting-ai-discover-status" class="setting-ai-discover-status hidden" aria-live="polite"></span>
+                </div>
+                <div class="setting-ai-inline-row">
+                  <select id="setting-ai-model-select" class="setting-select setting-ai-model-select" aria-label="AI Model">
+                    <option value="__custom__">Custom model...</option>
+                  </select>
+                  <button id="btn-ai-discover-models" class="btn-secondary" type="button">
+                    Dò Model
+                  </button>
+                </div>
+                <input
+                  id="setting-ai-custom-model"
+                  class="drawer-search-input setting-ai-input"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="Custom Model (nhập tay nếu proxy không mở /models)"
+                  aria-label="Custom AI Model"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- AI Assistant Panel (440px drawer) -->
+      <div id="panel-ai" class="drawer-panel hidden" role="region" aria-label="AI Assistant">
+        <div class="drawer-header ai-header">
+          <div class="ai-header-left">
+            <h2 class="drawer-title">AI Assistant</h2>
+            <button
+              id="ai-active-badge"
+              class="ai-provider-badge"
+              type="button"
+              title="Open AI Settings"
+              aria-label="Active AI provider and model"
+            >
+              Gemini &middot; Not configured
+            </button>
+            <span id="ai-incognito-note" class="ai-incognito-note hidden" title="Incognito AI chats stay in RAM only">
+              Private (RAM)
+            </span>
+          </div>
+          <div class="drawer-header-actions ai-header-actions">
+            <select id="ai-conversation-select" class="ai-conv-select" aria-label="AI conversations">
+              <option value="">New Chat</option>
+            </select>
+            <button id="btn-ai-new-chat" class="btn-secondary" type="button">+ New</button>
+            <button id="btn-ai-delete-chat" class="btn-secondary btn-danger-text" type="button">Delete</button>
+            <button class="icon-btn drawer-close-btn" type="button" data-close-drawer title="Close (Esc)" aria-label="Close drawer">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="ai-messages" class="ai-messages" role="log" aria-live="polite"></div>
+
+        <div id="ai-error-banner" class="ai-error-banner hidden" role="alert"></div>
+
+        <div class="ai-composer">
+          <div class="ai-quick-row">
+            <button id="btn-ai-summarize-page" class="btn-secondary ai-quick-btn" type="button">
+              Tóm tắt trang này
+            </button>
+            <label class="ai-context-toggle">
+              <input id="ai-include-context" type="checkbox" />
+              <span>Đính kèm nội dung trang (&le; 12,000 ký tự)</span>
+            </label>
+          </div>
+          <div class="ai-input-row">
+            <textarea
+              id="ai-prompt-input"
+              class="ai-prompt-input"
+              rows="2"
+              placeholder="Hỏi AI bất kỳ điều gì... (Enter gửi, Shift+Enter xuống dòng)"
+              aria-label="AI prompt"
+            ></textarea>
+            <div class="ai-composer-actions">
+              <button id="btn-ai-stop" class="btn-secondary btn-danger-text hidden" type="button">
+                Stop
+              </button>
+              <button id="btn-ai-send" class="ai-send-btn" type="button">
+                Send
+              </button>
+            </div>
           </div>
         </div>
       </div>

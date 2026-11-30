@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 use adblock_core::AdblockEngine;
+use ai_core::DiscoveredModel;
 use downloader_core::HlsVariant;
 use storage::DownloadState;
 use tao::{
@@ -368,6 +369,7 @@ pub fn map_accelerator_key_to_shortcut(
             0x52 => Some(ShortcutActionId::HardReload),        // R
             0x49 => Some(ShortcutActionId::OpenDevTools),      // I
             0x4E => Some(ShortcutActionId::NewIncognitoWindow), // N
+            0x41 => Some(ShortcutActionId::ToggleAiPanel),     // A
             VK_OEM_PLUS => Some(ShortcutActionId::ZoomIn),
             _ => None,
         };
@@ -385,11 +387,24 @@ pub fn map_accelerator_key_to_shortcut(
     None
 }
 
+/// Returns `true` when bare `Esc` should pass straight through to WebView2 to exit HTML5 fullscreen.
+pub fn should_passthrough_escape(
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    html5_fullscreen_active: bool,
+) -> bool {
+    const VK_ESCAPE: u32 = 0x1B;
+    vk == VK_ESCAPE && !ctrl && !shift && !alt && html5_fullscreen_active
+}
+
 #[cfg(target_os = "windows")]
 fn attach_accelerator_key_handler(
     webview: &WebView,
     window_id: WindowId,
     proxy: EventLoopProxy<UserEvent>,
+    html5_fullscreen_active: Arc<AtomicBool>,
 ) -> wry::Result<()> {
     use webview2_com::{
         AcceleratorKeyPressedEventHandler,
@@ -422,6 +437,17 @@ fn attach_accelerator_key_handler(
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
 
+        if should_passthrough_escape(
+            vk,
+            ctrl,
+            shift,
+            alt,
+            html5_fullscreen_active.load(Ordering::Relaxed),
+        ) {
+            unsafe { args.SetHandled(false)? };
+            return Ok(());
+        }
+
         if let Some(action) = map_accelerator_key_to_shortcut(vk, ctrl, shift, alt) {
             if action != ShortcutActionId::StopOrEscape {
                 unsafe { args.SetHandled(true)? };
@@ -433,6 +459,39 @@ fn attach_accelerator_key_handler(
 
     let mut token = 0i64;
     unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }
+        .map_err(|e| wry::Error::from(windows::core::Error::from(e)))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn attach_fullscreen_handler(
+    webview: &WebView,
+    window_id: WindowId,
+    tab_id: u64,
+    proxy: EventLoopProxy<UserEvent>,
+) -> wry::Result<()> {
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    use windows_core::BOOL;
+
+    let core_webview = webview.webview();
+    let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+        move |sender, _args| {
+            let Some(sender) = sender else {
+                return Ok(());
+            };
+            let mut is_full = BOOL::default();
+            unsafe { sender.ContainsFullScreenElement(&mut is_full)? };
+            let _ = proxy.send_event(UserEvent::VideoFullscreenChanged {
+                window_id,
+                tab_id,
+                is_fullscreen: is_full.as_bool(),
+            });
+            Ok(())
+        },
+    ));
+
+    let mut token = 0i64;
+    unsafe { core_webview.add_ContainsFullScreenElementChanged(&handler, &mut token) }
         .map_err(|e| wry::Error::from(windows::core::Error::from(e)))?;
     Ok(())
 }
@@ -551,6 +610,35 @@ pub enum UserEvent {
         window_id: WindowId,
         uri: String,
     },
+    VideoFullscreenChanged {
+        window_id: WindowId,
+        tab_id: u64,
+        is_fullscreen: bool,
+    },
+    AiStreamChunk {
+        window_id: WindowId,
+        conversation_id: i64,
+        delta: String,
+    },
+    AiStreamDone {
+        window_id: WindowId,
+        stream_id: u64,
+        conversation_id: i64,
+        full_text: String,
+        is_incognito: bool,
+    },
+    AiStreamError {
+        window_id: WindowId,
+        stream_id: u64,
+        conversation_id: Option<i64>,
+        error: String,
+    },
+    AiModelsDiscovered {
+        window_id: WindowId,
+        provider: String,
+        models: Vec<DiscoveredModel>,
+        error: Option<String>,
+    },
     TorrentProgressTick,
 }
 
@@ -654,6 +742,7 @@ pub struct Tab {
     pub is_muted: bool,
     pub unlock_copy: bool,
     pub is_translated: Arc<AtomicBool>,
+    pub is_html5_fullscreen: bool,
     pub detected_media: Vec<MediaItem>,
     pub webview: WebView,
     shared_url: Arc<RwLock<String>>,
@@ -698,16 +787,29 @@ impl Tab {
     }
 }
 
-/// Computes `(chrome_rect, content_rect)` in logical pixels for the 2-layer WebView layout.
-pub fn compute_layout_rects(
+/// Computes `(chrome_rect, content_rect)` in logical pixels, collapsing Top Chrome when `html5_fullscreen` is `true`.
+pub fn compute_layout_rects_with_fullscreen(
     window_width: f64,
     window_height: f64,
-    find_bar_open: bool,
     drawer_open: bool,
     drawer_height: u32,
+    find_bar_open: bool,
+    html5_fullscreen: bool,
 ) -> (Rect, Rect) {
     let w = window_width.max(0.0);
     let h = window_height.max(0.0);
+    if html5_fullscreen {
+        let chrome_rect = Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(w, 0.0).into(),
+        };
+        let content_rect = Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(w, h).into(),
+        };
+        return (chrome_rect, content_rect);
+    }
+
     let base_chrome = CHROME_HEIGHT + if find_bar_open { FIND_BAR_HEIGHT } else { 0.0 };
     let available_for_drawer = (h - base_chrome).max(0.0);
     let effective_drawer = if drawer_open {
@@ -729,6 +831,25 @@ pub fn compute_layout_rects(
     (chrome_rect, content_rect)
 }
 
+/// Computes `(chrome_rect, content_rect)` in logical pixels for the 2-layer WebView layout.
+#[allow(dead_code)]
+pub fn compute_layout_rects(
+    window_width: f64,
+    window_height: f64,
+    find_bar_open: bool,
+    drawer_open: bool,
+    drawer_height: u32,
+) -> (Rect, Rect) {
+    compute_layout_rects_with_fullscreen(
+        window_width,
+        window_height,
+        drawer_open,
+        drawer_height,
+        find_bar_open,
+        false,
+    )
+}
+
 /// Manages the lifecycle, visibility, and bounds of all Content WebView tabs.
 pub struct TabManager {
     window_id: WindowId,
@@ -742,6 +863,7 @@ pub struct TabManager {
     find_bar_open: bool,
     drawer_open: bool,
     drawer_height: u32,
+    html5_fullscreen_active: Arc<AtomicBool>,
     proxy: EventLoopProxy<UserEvent>,
     adblock_engine: Arc<AdblockEngine>,
     default_unlock_copy: bool,
@@ -770,6 +892,7 @@ impl TabManager {
             find_bar_open: false,
             drawer_open: false,
             drawer_height: 0,
+            html5_fullscreen_active: Arc::new(AtomicBool::new(false)),
             proxy,
             adblock_engine,
             default_unlock_copy,
@@ -791,24 +914,55 @@ impl TabManager {
         self.tabs.get(&tab_id)
     }
 
+    pub fn html5_fullscreen_active(&self) -> bool {
+        self.html5_fullscreen_active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_html5_fullscreen(&mut self, tab_id: u64, active: bool) {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.is_html5_fullscreen = active;
+        }
+        let active_fs = self
+            .tabs
+            .get(&self.active_tab_id)
+            .is_some_and(|t| t.is_html5_fullscreen);
+        self.html5_fullscreen_active
+            .store(active_fs, Ordering::Relaxed);
+    }
+
+    pub fn exit_active_html5_fullscreen(&mut self) {
+        let active_id = self.active_tab_id;
+        if let Some(tab) = self.tabs.get_mut(&active_id)
+            && tab.is_html5_fullscreen
+        {
+            tab.is_html5_fullscreen = false;
+            let _ = tab
+                .webview
+                .evaluate_script("if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }");
+        }
+        self.html5_fullscreen_active.store(false, Ordering::Relaxed);
+    }
+
     pub fn chrome_rect(&self) -> Rect {
-        compute_layout_rects(
+        compute_layout_rects_with_fullscreen(
             self.window_size.width,
             self.window_size.height,
-            self.find_bar_open,
             self.drawer_open,
             self.drawer_height,
+            self.find_bar_open,
+            self.html5_fullscreen_active(),
         )
         .0
     }
 
     pub fn content_rect(&self) -> Rect {
-        compute_layout_rects(
+        compute_layout_rects_with_fullscreen(
             self.window_size.width,
             self.window_size.height,
-            self.find_bar_open,
             self.drawer_open,
             self.drawer_height,
+            self.find_bar_open,
+            self.html5_fullscreen_active(),
         )
         .1
     }
@@ -824,9 +978,16 @@ impl TabManager {
             .unwrap_or(DEFAULT_NEW_TAB_URL)
             .to_string();
 
-        if let Some(prev) = self.tabs.get(&self.active_tab_id) {
+        if let Some(prev) = self.tabs.get_mut(&self.active_tab_id) {
+            if prev.is_html5_fullscreen {
+                prev.is_html5_fullscreen = false;
+                let _ = prev.webview.evaluate_script(
+                    "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }",
+                );
+            }
             let _ = prev.webview.set_visible(false);
         }
+        self.html5_fullscreen_active.store(false, Ordering::Relaxed);
 
         let bounds = self.content_rect();
         let window_id = self.window_id;
@@ -929,8 +1090,18 @@ impl TabManager {
         }
 
         #[cfg(target_os = "windows")]
-        if let Err(err) = attach_accelerator_key_handler(&webview, window_id, self.proxy.clone()) {
+        if let Err(err) = attach_accelerator_key_handler(
+            &webview,
+            window_id,
+            self.proxy.clone(),
+            Arc::clone(&self.html5_fullscreen_active),
+        ) {
             eprintln!("Warning: failed to attach accelerator key handler for tab {tab_id}: {err}");
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Err(err) = attach_fullscreen_handler(&webview, window_id, tab_id, self.proxy.clone()) {
+            eprintln!("Warning: failed to attach fullscreen handler for tab {tab_id}: {err}");
         }
 
         let is_translated = Arc::new(AtomicBool::new(false));
@@ -958,6 +1129,7 @@ impl TabManager {
             is_muted: false,
             unlock_copy: self.default_unlock_copy,
             is_translated,
+            is_html5_fullscreen: false,
             detected_media: Vec::new(),
             webview,
             shared_url,
@@ -982,9 +1154,23 @@ impl TabManager {
             return true;
         }
 
-        if let Some(prev) = self.tabs.get(&self.active_tab_id) {
+        if let Some(prev) = self.tabs.get_mut(&self.active_tab_id) {
+            if prev.is_html5_fullscreen {
+                prev.is_html5_fullscreen = false;
+                let _ = prev.webview.evaluate_script(
+                    "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }",
+                );
+            }
             let _ = prev.webview.set_visible(false);
         }
+
+        self.active_tab_id = tab_id;
+        let next_fs = self
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|t| t.is_html5_fullscreen);
+        self.html5_fullscreen_active
+            .store(next_fs, Ordering::Relaxed);
 
         let rect = self.content_rect();
         if let Some(next) = self.tabs.get(&tab_id) {
@@ -992,7 +1178,6 @@ impl TabManager {
             let _ = next.webview.set_visible(true);
         }
 
-        self.active_tab_id = tab_id;
         true
     }
 
@@ -1008,6 +1193,7 @@ impl TabManager {
         }
 
         if self.tab_order.is_empty() {
+            self.html5_fullscreen_active.store(false, Ordering::Relaxed);
             self.create_tab(window, None)?;
             return Ok(());
         }
@@ -1016,6 +1202,12 @@ impl TabManager {
             let next_idx = pos.min(self.tab_order.len() - 1);
             let next_id = self.tab_order[next_idx];
             self.active_tab_id = next_id;
+            let next_fs = self
+                .tabs
+                .get(&next_id)
+                .is_some_and(|t| t.is_html5_fullscreen);
+            self.html5_fullscreen_active
+                .store(next_fs, Ordering::Relaxed);
             let rect = self.content_rect();
             if let Some(next_tab) = self.tabs.get(&next_id) {
                 let _ = next_tab.webview.set_bounds(rect);
@@ -1541,6 +1733,37 @@ impl TabManager {
         Ok(true)
     }
 
+    /// Collects `{ title, url, text }` (capped at 12,000 chars) from the active Content WebView
+    /// and posts `ContentIpcMessage::PageContextExtracted` tagged with the Rust-issued `request_id` nonce.
+    pub fn extract_active_page_context(&self, request_id: &str) -> wry::Result<Option<u64>> {
+        let Some(tab) = self.tabs.get(&self.active_tab_id) else {
+            return Ok(None);
+        };
+        let req_id_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            r#"(() => {{
+  const reqId = {req_id_json};
+  const title = typeof document.title === 'string' ? document.title : '';
+  const url = typeof location !== 'undefined' && typeof location.href === 'string' ? location.href : '';
+  const rawText = (document.body && typeof document.body.innerText === 'string') ? document.body.innerText : '';
+  const text = Array.from(rawText).slice(0, 12000).join('');
+  if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+    window.ipc.postMessage(JSON.stringify({{
+      type: 'PageContextExtracted',
+      payload: {{
+        request_id: reqId,
+        title: title,
+        url: url,
+        text: text
+      }}
+    }}));
+  }}
+}})();"#
+        );
+        tab.webview.evaluate_script(&script)?;
+        Ok(Some(tab.id))
+    }
+
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
         self.tab_order
             .iter()
@@ -1600,6 +1823,45 @@ mod tests {
         assert_eq!(chrome_both.size, LogicalSize::new(1280.0, 476.0).into());
         assert_eq!(content_both.position, LogicalPosition::new(0.0, 476.0).into());
         assert_eq!(content_both.size, LogicalSize::new(1280.0, 324.0).into());
+    }
+
+    #[test]
+    fn layout_rects_with_html5_fullscreen_fills_entire_viewport() {
+        let (chrome, content) =
+            compute_layout_rects_with_fullscreen(1920.0, 1080.0, true, 360, true, true);
+        assert_eq!(chrome.position, LogicalPosition::new(0.0, 0.0).into());
+        assert_eq!(chrome.size, LogicalSize::new(1920.0, 0.0).into());
+        assert_eq!(content.position, LogicalPosition::new(0.0, 0.0).into());
+        assert_eq!(content.size, LogicalSize::new(1920.0, 1080.0).into());
+
+        // When HTML5 fullscreen exits, Top Chrome (76px) + Find Bar (40px) + Drawer (360px) restore.
+        let (chrome_restored, content_restored) =
+            compute_layout_rects_with_fullscreen(1920.0, 1080.0, true, 360, true, false);
+        assert_eq!(chrome_restored.size, LogicalSize::new(1920.0, 476.0).into());
+        assert_eq!(
+            content_restored.position,
+            LogicalPosition::new(0.0, 476.0).into()
+        );
+        assert_eq!(
+            content_restored.size,
+            LogicalSize::new(1920.0, 604.0).into()
+        );
+
+        // Negative dimensions clamp safely to 0.
+        let (chrome_neg, content_neg) =
+            compute_layout_rects_with_fullscreen(-100.0, -50.0, false, 0, false, true);
+        assert_eq!(chrome_neg.size, LogicalSize::new(0.0, 0.0).into());
+        assert_eq!(content_neg.size, LogicalSize::new(0.0, 0.0).into());
+    }
+
+    #[test]
+    fn escape_passthrough_only_triggers_during_html5_fullscreen() {
+        assert!(should_passthrough_escape(0x1B, false, false, false, true));
+        assert!(!should_passthrough_escape(0x1B, false, false, false, false));
+        assert!(!should_passthrough_escape(0x1B, true, false, false, true));
+        assert!(!should_passthrough_escape(0x1B, false, true, false, true));
+        assert!(!should_passthrough_escape(0x1B, false, false, true, true));
+        assert!(!should_passthrough_escape(0x7A, false, false, false, true));
     }
 
     #[test]
@@ -1745,6 +2007,10 @@ mod tests {
         assert_eq!(
             map_accelerator_key_to_shortcut(0x41, false, false, false),
             None
+        );
+        assert_eq!(
+            map_accelerator_key_to_shortcut(0x41, true, true, false),
+            Some(ShortcutActionId::ToggleAiPanel)
         );
     }
 

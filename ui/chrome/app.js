@@ -2,7 +2,15 @@
   "use strict";
 
   const DRAWER_PANEL_HEIGHT = 360;
+  const AI_DRAWER_PANEL_HEIGHT = 440;
   const THEME_STORAGE_KEY = "browserrust-theme";
+  const AI_DISCOVER_DEBOUNCE_MS = 600;
+  const AI_DEFAULT_BASE_URLS = {
+    gemini: "https://generativelanguage.googleapis.com/v1beta",
+    claude: "https://api.anthropic.com/v1",
+    agnes: "https://apihub.agnes-ai.com/v1",
+    openai: "https://api.openai.com/v1",
+  };
 
   const hasNativeIpc = () =>
     Boolean(window.ipc && typeof window.ipc.postMessage === "function");
@@ -60,10 +68,66 @@
     unlock_copy_default: false,
     floating_video_button: true,
     translate_target_lang: "vi",
+    active_ai_provider: "gemini",
+    active_ai_model: "",
     mediaItems: [],
     activeMediaTab: "videos",
     selectedVariants: {},
-    activeDrawer: null, // null | "bookmarks" | "history" | "media" | "downloads" | "extensions" | "settings"
+    activeDrawer: null, // null | "bookmarks" | "history" | "media" | "downloads" | "extensions" | "settings" | "ai"
+    ai: {
+      conversations: [],
+      activeConversationId: null,
+      messages: [],
+      isStreaming: false,
+      streamingConversationId: null,
+      streamingText: "",
+      error: null,
+      loadedConversations: false,
+    },
+    aiConfig: {
+      selectedProvider: "gemini",
+      initializedFromBackend: false,
+      providers: {
+        gemini: {
+          provider: "gemini",
+          base_url: AI_DEFAULT_BASE_URLS.gemini,
+          masked_key: "",
+          has_key: false,
+          selected_model: "",
+          updated_at: "",
+        },
+        claude: {
+          provider: "claude",
+          base_url: AI_DEFAULT_BASE_URLS.claude,
+          masked_key: "",
+          has_key: false,
+          selected_model: "",
+          updated_at: "",
+        },
+        agnes: {
+          provider: "agnes",
+          base_url: AI_DEFAULT_BASE_URLS.agnes,
+          masked_key: "",
+          has_key: false,
+          selected_model: "",
+          updated_at: "",
+        },
+        openai: {
+          provider: "openai",
+          base_url: AI_DEFAULT_BASE_URLS.openai,
+          masked_key: "",
+          has_key: false,
+          selected_model: "",
+          updated_at: "",
+        },
+      },
+      discoveredModelsByProvider: {},
+      discovering: false,
+      discoverStatus: "",
+      discoverIsError: false,
+      urlError: "",
+      clearApiKeyAfterSave: false,
+    },
     findBar: {
       open: false,
       query: "",
@@ -128,6 +192,7 @@
     iconStop: document.getElementById("icon-stop"),
     omniboxForm: document.getElementById("omnibox-form"),
     omniboxInput: document.getElementById("omnibox-input"),
+    btnOmniboxAi: document.getElementById("btn-omnibox-ai"),
     btnZoomPill: document.getElementById("btn-zoom-pill"),
     btnBookmark: document.getElementById("btn-bookmark"),
     btnAdblock: document.getElementById("btn-adblock"),
@@ -143,6 +208,7 @@
     downloadsBadge: document.getElementById("downloads-badge"),
     btnPanelExtensions: document.getElementById("btn-panel-extensions"),
     btnPanelSettings: document.getElementById("btn-panel-settings"),
+    btnPanelAi: document.getElementById("btn-panel-ai"),
     findBar: document.getElementById("find-bar"),
     findInput: document.getElementById("find-input"),
     findCount: document.getElementById("find-count"),
@@ -157,6 +223,19 @@
     panelDownloads: document.getElementById("panel-downloads"),
     panelExtensions: document.getElementById("panel-extensions"),
     panelSettings: document.getElementById("panel-settings"),
+    panelAi: document.getElementById("panel-ai"),
+    aiActiveBadge: document.getElementById("ai-active-badge"),
+    aiIncognitoNote: document.getElementById("ai-incognito-note"),
+    aiConversationSelect: document.getElementById("ai-conversation-select"),
+    btnAiNewChat: document.getElementById("btn-ai-new-chat"),
+    btnAiDeleteChat: document.getElementById("btn-ai-delete-chat"),
+    aiMessages: document.getElementById("ai-messages"),
+    aiErrorBanner: document.getElementById("ai-error-banner"),
+    btnAiSummarizePage: document.getElementById("btn-ai-summarize-page"),
+    aiIncludeContext: document.getElementById("ai-include-context"),
+    aiPromptInput: document.getElementById("ai-prompt-input"),
+    btnAiStop: document.getElementById("btn-ai-stop"),
+    btnAiSend: document.getElementById("btn-ai-send"),
     mediaTabVideos: document.getElementById("media-tab-videos"),
     mediaTabImages: document.getElementById("media-tab-images"),
     btnScanMedia: document.getElementById("btn-scan-media"),
@@ -192,11 +271,26 @@
     customFilterPath: document.getElementById("custom-filter-path"),
     btnLoadCustomFilter: document.getElementById("btn-load-custom-filter"),
     settingsFilterStatus: document.getElementById("settings-filter-status"),
+    settingAiSection: document.getElementById("setting-ai-section"),
+    settingAiStatusBadge: document.getElementById("setting-ai-status-badge"),
+    settingAiProvider: document.getElementById("setting-ai-provider"),
+    settingAiBaseUrl: document.getElementById("setting-ai-base-url"),
+    btnAiResetUrl: document.getElementById("btn-ai-reset-url"),
+    settingAiUrlError: document.getElementById("setting-ai-url-error"),
+    settingAiApiKey: document.getElementById("setting-ai-api-key"),
+    settingAiKeyHint: document.getElementById("setting-ai-key-hint"),
+    btnAiClearKey: document.getElementById("btn-ai-clear-key"),
+    settingAiModelSelect: document.getElementById("setting-ai-model-select"),
+    btnAiDiscoverModels: document.getElementById("btn-ai-discover-models"),
+    settingAiDiscoverStatus: document.getElementById("setting-ai-discover-status"),
+    settingAiCustomModel: document.getElementById("setting-ai-custom-model"),
+    btnAiSaveConfig: document.getElementById("btn-ai-save-config"),
     errorToast: document.getElementById("error-toast"),
   };
 
   let toastTimer = null;
   let historySearchTimer = null;
+  let aiDiscoverTimer = null;
   let contextMenuTabId = null;
 
   // ===========================
@@ -455,6 +549,272 @@
       const msg = state.filters_status_message || "";
       el.settingsFilterStatus.textContent = msg;
       el.settingsFilterStatus.classList.toggle("hidden", !msg);
+    }
+
+    renderAiSettings();
+  }
+
+  function isLoopbackHttpUrl(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || "").trim());
+      if (parsed.protocol !== "http:") return false;
+      const host = (parsed.hostname || "").toLowerCase();
+      return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function validateAiBaseUrlClient(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) {
+      return { ok: false, error: "Base URL không được để trống." };
+    }
+    if (/[\r\n\0]/.test(trimmed)) {
+      return { ok: false, error: "Base URL chứa ký tự điều khiển không hợp lệ." };
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch (_) {
+      return { ok: false, error: "Base URL không đúng định dạng URL." };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: "Base URL không được chứa username/password." };
+    }
+    if (parsed.search || parsed.hash) {
+      return { ok: false, error: "Base URL không được chứa query (?) hoặc fragment (#)." };
+    }
+    if (parsed.protocol === "https:") {
+      if (!parsed.hostname) {
+        return { ok: false, error: "https:// Base URL phải có hostname hợp lệ." };
+      }
+      return { ok: true, normalized: trimmed.replace(/\/+$/, "") };
+    }
+    if (isLoopbackHttpUrl(trimmed)) {
+      return { ok: true, normalized: trimmed.replace(/\/+$/, "") };
+    }
+    return {
+      ok: false,
+      error: "Chỉ cho phép https:// hoặc loopback http:// (localhost, 127.0.0.1, [::1]).",
+    };
+  }
+
+  function getAiProviderConfig(providerId) {
+    const id = String(providerId || "gemini").toLowerCase();
+    return (
+      state.aiConfig.providers[id] || {
+        provider: id,
+        base_url: AI_DEFAULT_BASE_URLS[id] || "",
+        masked_key: "",
+        has_key: false,
+        selected_model: "",
+        updated_at: "",
+      }
+    );
+  }
+
+  function loadAiProviderIntoForm(providerId, preserveInputs) {
+    const id = String(providerId || "gemini").toLowerCase();
+    state.aiConfig.selectedProvider = id;
+    const cfg = getAiProviderConfig(id);
+    if (el.settingAiProvider) {
+      el.settingAiProvider.value = id;
+    }
+    if (!preserveInputs) {
+      if (el.settingAiBaseUrl) {
+        el.settingAiBaseUrl.value = cfg.base_url || AI_DEFAULT_BASE_URLS[id] || "";
+      }
+      if (el.settingAiApiKey) {
+        el.settingAiApiKey.value = "";
+      }
+      if (el.settingAiCustomModel) {
+        el.settingAiCustomModel.value = "";
+      }
+      if (el.settingAiModelSelect) {
+        el.settingAiModelSelect.textContent = "";
+      }
+      state.aiConfig.urlError = "";
+      state.aiConfig.discoverStatus = "";
+      state.aiConfig.discoverIsError = false;
+    }
+    renderAiSettings();
+  }
+
+  function renderAiSettings() {
+    if (!el.settingAiSection) return;
+
+    const providerId = state.aiConfig.selectedProvider || state.active_ai_provider || "gemini";
+    const cfg = getAiProviderConfig(providerId);
+
+    if (el.settingAiProvider && el.settingAiProvider.value !== providerId) {
+      el.settingAiProvider.value = providerId;
+    }
+
+    if (
+      el.settingAiBaseUrl &&
+      document.activeElement !== el.settingAiBaseUrl &&
+      !el.settingAiBaseUrl.value.trim() &&
+      !state.aiConfig.urlError
+    ) {
+      el.settingAiBaseUrl.value = cfg.base_url || AI_DEFAULT_BASE_URLS[providerId] || "";
+    }
+
+    const isConfigured = Boolean(cfg.has_key);
+    if (el.settingAiStatusBadge) {
+      el.settingAiStatusBadge.textContent = isConfigured ? "Đã cấu hình" : "Chưa có Key";
+      el.settingAiStatusBadge.classList.toggle("is-configured", isConfigured);
+      el.settingAiStatusBadge.classList.toggle("is-unconfigured", !isConfigured);
+    }
+
+    if (el.settingAiKeyHint) {
+      if (cfg.has_key && cfg.masked_key) {
+        el.settingAiKeyHint.textContent = `Đã lưu: ${cfg.masked_key}`;
+        el.settingAiKeyHint.classList.add("is-saved");
+      } else {
+        el.settingAiKeyHint.textContent = "Chưa lưu key";
+        el.settingAiKeyHint.classList.remove("is-saved");
+      }
+    }
+
+    if (el.btnAiClearKey) {
+      const hasTyped = Boolean(el.settingAiApiKey && el.settingAiApiKey.value.length > 0);
+      el.btnAiClearKey.disabled = !cfg.has_key && !hasTyped;
+    }
+
+    if (el.settingAiUrlError) {
+      const err = state.aiConfig.urlError || "";
+      el.settingAiUrlError.textContent = err;
+      el.settingAiUrlError.classList.toggle("hidden", !err);
+    }
+
+    if (el.btnAiDiscoverModels) {
+      el.btnAiDiscoverModels.disabled = Boolean(state.aiConfig.discovering);
+      el.btnAiDiscoverModels.textContent = state.aiConfig.discovering ? "Đang dò..." : "Dò Model";
+    }
+
+    if (el.settingAiDiscoverStatus) {
+      const status = state.aiConfig.discoverStatus || "";
+      el.settingAiDiscoverStatus.textContent = status;
+      el.settingAiDiscoverStatus.classList.toggle("hidden", !status);
+      el.settingAiDiscoverStatus.classList.toggle("is-error", Boolean(state.aiConfig.discoverIsError));
+      el.settingAiDiscoverStatus.classList.toggle(
+        "is-success",
+        Boolean(status && !state.aiConfig.discoverIsError && !state.aiConfig.discovering)
+      );
+    }
+
+    if (el.settingAiModelSelect) {
+      const previousSelect = el.settingAiModelSelect.value;
+      const customTyped = el.settingAiCustomModel ? el.settingAiCustomModel.value.trim() : "";
+      const discovered = Array.isArray(state.aiConfig.discoveredModelsByProvider[providerId])
+        ? state.aiConfig.discoveredModelsByProvider[providerId]
+        : [];
+      const savedModel = (cfg.selected_model || "").trim();
+
+      el.settingAiModelSelect.textContent = "";
+      const seen = new Set();
+
+      for (const m of discovered) {
+        if (!m || !m.id || seen.has(m.id)) continue;
+        seen.add(m.id);
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent =
+          m.display_name && m.display_name !== m.id ? `${m.display_name} (${m.id})` : m.id;
+        el.settingAiModelSelect.appendChild(opt);
+      }
+
+      if (savedModel && !seen.has(savedModel)) {
+        seen.add(savedModel);
+        const savedOpt = document.createElement("option");
+        savedOpt.value = savedModel;
+        savedOpt.textContent = `${savedModel} (đã lưu)`;
+        el.settingAiModelSelect.appendChild(savedOpt);
+      }
+
+      const customOpt = document.createElement("option");
+      customOpt.value = "__custom__";
+      customOpt.textContent = "Custom model (nhập tay)...";
+      el.settingAiModelSelect.appendChild(customOpt);
+
+      if (customTyped) {
+        el.settingAiModelSelect.value = "__custom__";
+      } else if (previousSelect && previousSelect !== "__custom__" && seen.has(previousSelect)) {
+        el.settingAiModelSelect.value = previousSelect;
+      } else if (savedModel && seen.has(savedModel)) {
+        el.settingAiModelSelect.value = savedModel;
+      } else if (discovered.length > 0 && discovered[0] && discovered[0].id) {
+        el.settingAiModelSelect.value = discovered[0].id;
+      } else {
+        el.settingAiModelSelect.value = "__custom__";
+      }
+    }
+  }
+
+  function resolveEffectiveAiModel() {
+    const custom = el.settingAiCustomModel ? el.settingAiCustomModel.value.trim() : "";
+    if (custom) return custom;
+    const selected = el.settingAiModelSelect ? el.settingAiModelSelect.value.trim() : "";
+    return selected && selected !== "__custom__" ? selected : "";
+  }
+
+  function triggerAiModelDiscovery(isAuto) {
+    const providerId = state.aiConfig.selectedProvider || "gemini";
+    const rawUrl = el.settingAiBaseUrl ? el.settingAiBaseUrl.value : "";
+    const validation = validateAiBaseUrlClient(rawUrl);
+    if (!validation.ok) {
+      state.aiConfig.urlError = validation.error;
+      renderAiSettings();
+      return;
+    }
+    state.aiConfig.urlError = "";
+
+    const typedKey = el.settingAiApiKey ? el.settingAiApiKey.value.trim() : "";
+    const cfg = getAiProviderConfig(providerId);
+    const hasKeyOrLoopback =
+      Boolean(typedKey) || Boolean(cfg.has_key) || isLoopbackHttpUrl(validation.normalized);
+
+    if (!hasKeyOrLoopback) {
+      if (!isAuto) {
+        state.aiConfig.discoverIsError = true;
+        state.aiConfig.discoverStatus = "Nhập API Key hoặc dùng endpoint localhost để dò model.";
+        renderAiSettings();
+      }
+      return;
+    }
+
+    state.aiConfig.discovering = true;
+    state.aiConfig.discoverIsError = false;
+    state.aiConfig.discoverStatus = "Đang dò models...";
+    renderAiSettings();
+
+    sendCommand("AiDiscoverModels", {
+      provider: providerId,
+      base_url: validation.normalized,
+      api_key: typedKey || null,
+    });
+  }
+
+  function scheduleAiModelDiscovery() {
+    clearTimeout(aiDiscoverTimer);
+    const rawUrl = el.settingAiBaseUrl ? el.settingAiBaseUrl.value : "";
+    const validation = validateAiBaseUrlClient(rawUrl);
+    if (!validation.ok) {
+      state.aiConfig.urlError = validation.error;
+      renderAiSettings();
+      return;
+    }
+    state.aiConfig.urlError = "";
+    renderAiSettings();
+
+    const providerId = state.aiConfig.selectedProvider || "gemini";
+    const typedKey = el.settingAiApiKey ? el.settingAiApiKey.value.trim() : "";
+    const cfg = getAiProviderConfig(providerId);
+    if (typedKey || cfg.has_key || isLoopbackHttpUrl(validation.normalized)) {
+      aiDiscoverTimer = setTimeout(() => {
+        triggerAiModelDiscovery(true);
+      }, AI_DISCOVER_DEBOUNCE_MS);
     }
   }
 
@@ -1091,6 +1451,439 @@
     if (el.incognitoBadge) {
       el.incognitoBadge.classList.toggle("hidden", !isIncognito);
     }
+    if (el.aiIncognitoNote) {
+      el.aiIncognitoNote.classList.toggle("hidden", !isIncognito);
+    }
+  }
+
+  // ===========================
+  // Safe Markdown DOM Renderer (0 innerHTML)
+  // ===========================
+  function copyTextToClipboard(text, btn) {
+    const restore = (label) => {
+      if (!btn) return;
+      const orig = btn.dataset.origLabel || btn.textContent;
+      btn.dataset.origLabel = orig;
+      btn.textContent = label;
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => {
+        btn.textContent = orig;
+      }, 1400);
+    };
+
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        restore("Copied!");
+      } catch (_) {
+        restore("Copy failed");
+      }
+    };
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(
+        () => restore("Copied!"),
+        () => fallbackCopy()
+      );
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  function isSafeHttpUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    return /^https?:\/\/\S+$/i.test(trimmed);
+  }
+
+  function appendInlineMarkdown(parent, text) {
+    const str = String(text || "");
+    let i = 0;
+    let plain = "";
+
+    const flushPlain = () => {
+      if (plain.length > 0) {
+        parent.appendChild(document.createTextNode(plain));
+        plain = "";
+      }
+    };
+
+    while (i < str.length) {
+      const ch = str[i];
+
+      // Inline code: `...`
+      if (ch === "`") {
+        const closeIdx = str.indexOf("`", i + 1);
+        if (closeIdx > i + 1) {
+          flushPlain();
+          const codeEl = document.createElement("code");
+          codeEl.textContent = str.slice(i + 1, closeIdx);
+          parent.appendChild(codeEl);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+
+      // Links: [label](url) — strictly allow http:// or https:// only
+      if (ch === "[") {
+        const closeBracket = str.indexOf("]", i + 1);
+        if (closeBracket > i + 1 && str[closeBracket + 1] === "(") {
+          const closeParen = str.indexOf(")", closeBracket + 2);
+          if (closeParen > closeBracket + 2) {
+            const label = str.slice(i + 1, closeBracket);
+            const rawUrl = str.slice(closeBracket + 2, closeParen).trim();
+            flushPlain();
+            if (isSafeHttpUrl(rawUrl)) {
+              const linkBtn = document.createElement("button");
+              linkBtn.type = "button";
+              linkBtn.className = "ai-md-link";
+              linkBtn.textContent = label;
+              linkBtn.title = rawUrl;
+              linkBtn.addEventListener("click", () => {
+                sendCommand("Navigate", { input: rawUrl });
+              });
+              parent.appendChild(linkBtn);
+            } else {
+              parent.appendChild(
+                document.createTextNode(str.slice(i, closeParen + 1))
+              );
+            }
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+
+      // Bold: **...**
+      if (str.startsWith("**", i)) {
+        const closeIdx = str.indexOf("**", i + 2);
+        if (closeIdx > i + 2) {
+          flushPlain();
+          const strong = document.createElement("strong");
+          appendInlineMarkdown(strong, str.slice(i + 2, closeIdx));
+          parent.appendChild(strong);
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+
+      // Italic: *...*
+      if (ch === "*" && !str.startsWith("**", i)) {
+        let closeIdx = str.indexOf("*", i + 1);
+        while (closeIdx !== -1 && str.startsWith("**", closeIdx)) {
+          closeIdx = str.indexOf("*", closeIdx + 2);
+        }
+        if (closeIdx > i + 1) {
+          flushPlain();
+          const em = document.createElement("em");
+          appendInlineMarkdown(em, str.slice(i + 1, closeIdx));
+          parent.appendChild(em);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+
+      plain += ch;
+      i += 1;
+    }
+
+    flushPlain();
+  }
+
+  function renderSafeMarkdown(container, text) {
+    container.textContent = "";
+    const normalized = String(text || "").replace(/\r\n/g, "\n");
+    const lines = normalized.split("\n");
+    let idx = 0;
+
+    while (idx < lines.length) {
+      const line = lines[idx];
+      const trimmed = line.trim();
+
+      // Fenced code block ```lang
+      if (trimmed.startsWith("```")) {
+        const lang = trimmed.slice(3).trim();
+        const codeLines = [];
+        idx += 1;
+        while (idx < lines.length && !lines[idx].trim().startsWith("```")) {
+          codeLines.push(lines[idx]);
+          idx += 1;
+        }
+        if (idx < lines.length && lines[idx].trim().startsWith("```")) {
+          idx += 1;
+        }
+
+        const block = document.createElement("div");
+        block.className = "ai-code-block";
+
+        const header = document.createElement("div");
+        header.className = "ai-code-header";
+
+        const langSpan = document.createElement("span");
+        langSpan.className = "ai-code-lang";
+        langSpan.textContent = lang || "code";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "ai-code-copy-btn";
+        copyBtn.textContent = "Copy";
+        const codeText = codeLines.join("\n");
+        copyBtn.addEventListener("click", () => {
+          copyTextToClipboard(codeText, copyBtn);
+        });
+
+        header.appendChild(langSpan);
+        header.appendChild(copyBtn);
+
+        const pre = document.createElement("pre");
+        pre.className = "ai-code-pre";
+        const codeEl = document.createElement("code");
+        codeEl.textContent = codeText;
+        pre.appendChild(codeEl);
+
+        block.appendChild(header);
+        block.appendChild(pre);
+        container.appendChild(block);
+        continue;
+      }
+
+      if (trimmed === "") {
+        idx += 1;
+        continue;
+      }
+
+      // Headings (#, ##, ###)
+      const headingMatch = line.match(/^\s{0,3}(#{1,3})\s+(.*)$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const tag = level === 1 ? "h3" : level === 2 ? "h4" : "h5";
+        const headingEl = document.createElement(tag);
+        appendInlineMarkdown(headingEl, headingMatch[2]);
+        container.appendChild(headingEl);
+        idx += 1;
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const ul = document.createElement("ul");
+        while (idx < lines.length) {
+          const m = lines[idx].match(/^\s*[-*+]\s+(.*)$/);
+          if (!m) break;
+          const li = document.createElement("li");
+          appendInlineMarkdown(li, m[1]);
+          ul.appendChild(li);
+          idx += 1;
+        }
+        container.appendChild(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        const ol = document.createElement("ol");
+        while (idx < lines.length) {
+          const m = lines[idx].match(/^\s*\d+[.)]\s+(.*)$/);
+          if (!m) break;
+          const li = document.createElement("li");
+          appendInlineMarkdown(li, m[1]);
+          ol.appendChild(li);
+          idx += 1;
+        }
+        container.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph (contiguous plain lines)
+      const paraLines = [];
+      while (idx < lines.length) {
+        const cur = lines[idx];
+        const curTrim = cur.trim();
+        if (
+          curTrim === "" ||
+          curTrim.startsWith("```") ||
+          /^\s{0,3}#{1,3}\s+/.test(cur) ||
+          /^\s*[-*+]\s+/.test(cur) ||
+          /^\s*\d+[.)]\s+/.test(cur)
+        ) {
+          break;
+        }
+        paraLines.push(cur);
+        idx += 1;
+      }
+      if (paraLines.length > 0) {
+        const p = document.createElement("p");
+        paraLines.forEach((pLine, lineIdx) => {
+          if (lineIdx > 0) {
+            p.appendChild(document.createElement("br"));
+          }
+          appendInlineMarkdown(p, pLine);
+        });
+        container.appendChild(p);
+      }
+    }
+  }
+
+  function formatAiProviderDisplay(providerId) {
+    switch (String(providerId || "").toLowerCase()) {
+      case "gemini":
+        return "Gemini";
+      case "claude":
+        return "Claude";
+      case "agnes":
+        return "Agnes";
+      case "openai":
+        return "OpenAI";
+      default:
+        return providerId || "AI";
+    }
+  }
+
+  function buildAssistantCard(content, isStreamingCard) {
+    const row = document.createElement("div");
+    row.className = "ai-msg-row is-assistant";
+
+    const card = document.createElement("div");
+    card.className = "ai-msg-assistant-card";
+
+    const header = document.createElement("div");
+    header.className = "ai-msg-card-header";
+
+    const roleLabel = document.createElement("span");
+    roleLabel.className = "ai-msg-role-label";
+    roleLabel.textContent = isStreamingCard
+      ? `${formatAiProviderDisplay(state.active_ai_provider)} · Streaming...`
+      : formatAiProviderDisplay(state.active_ai_provider);
+
+    header.appendChild(roleLabel);
+
+    if (!isStreamingCard && content) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "ai-copy-msg-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", () => {
+        copyTextToClipboard(content, copyBtn);
+      });
+      header.appendChild(copyBtn);
+    }
+
+    const body = document.createElement("div");
+    body.className = "ai-md-body";
+    if (content) {
+      renderSafeMarkdown(body, content);
+    }
+    if (isStreamingCard) {
+      const cursor = document.createElement("span");
+      cursor.className = "ai-stream-cursor";
+      cursor.setAttribute("aria-hidden", "true");
+      body.appendChild(cursor);
+    }
+
+    card.appendChild(header);
+    card.appendChild(body);
+    row.appendChild(card);
+    return row;
+  }
+
+  function renderAiPanel() {
+    if (el.aiActiveBadge) {
+      const provLabel = formatAiProviderDisplay(state.active_ai_provider);
+      const modelLabel = (state.active_ai_model || "").trim();
+      el.aiActiveBadge.textContent = modelLabel
+        ? `${provLabel} · ${modelLabel}`
+        : `${provLabel} · Not configured`;
+    }
+
+    if (el.aiIncognitoNote) {
+      el.aiIncognitoNote.classList.toggle("hidden", !state.is_incognito);
+    }
+
+    if (el.aiConversationSelect) {
+      el.aiConversationSelect.textContent = "";
+      const convs = state.ai.conversations || [];
+      if (convs.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "New Chat";
+        el.aiConversationSelect.appendChild(opt);
+      } else {
+        for (const conv of convs) {
+          const opt = document.createElement("option");
+          opt.value = String(conv.id);
+          opt.textContent = conv.title || `Chat #${conv.id}`;
+          if (state.ai.activeConversationId === conv.id) {
+            opt.selected = true;
+          }
+          el.aiConversationSelect.appendChild(opt);
+        }
+      }
+      el.aiConversationSelect.disabled = convs.length === 0;
+    }
+
+    if (el.btnAiDeleteChat) {
+      el.btnAiDeleteChat.disabled = state.ai.activeConversationId === null;
+    }
+
+    if (el.aiErrorBanner) {
+      const errMsg = state.ai.error || "";
+      el.aiErrorBanner.textContent = errMsg;
+      el.aiErrorBanner.classList.toggle("hidden", !errMsg);
+    }
+
+    if (el.btnAiStop) {
+      el.btnAiStop.classList.toggle("hidden", !state.ai.isStreaming);
+    }
+    if (el.btnAiSend) {
+      el.btnAiSend.disabled = Boolean(state.ai.isStreaming);
+    }
+
+    if (!el.aiMessages) return;
+    el.aiMessages.textContent = "";
+
+    const msgs = state.ai.messages || [];
+    const showStreamBubble =
+      state.ai.isStreaming &&
+      (state.ai.streamingConversationId === null ||
+        state.ai.streamingConversationId === state.ai.activeConversationId);
+
+    if (msgs.length === 0 && !showStreamBubble) {
+      const empty = document.createElement("div");
+      empty.className = "ai-empty-state";
+      empty.textContent =
+        "Hỏi AI bằng ? <câu hỏi> hoặc @ai <câu hỏi> trên thanh địa chỉ, hoặc nhấn \"Tóm tắt trang này\" để tóm tắt tab đang mở.";
+      el.aiMessages.appendChild(empty);
+      return;
+    }
+
+    for (const msg of msgs) {
+      if (msg.role === "user") {
+        const row = document.createElement("div");
+        row.className = "ai-msg-row is-user";
+        const bubble = document.createElement("div");
+        bubble.className = "ai-msg-user-bubble";
+        bubble.textContent = msg.content || "";
+        row.appendChild(bubble);
+        el.aiMessages.appendChild(row);
+      } else {
+        el.aiMessages.appendChild(buildAssistantCard(msg.content || "", false));
+      }
+    }
+
+    if (showStreamBubble) {
+      el.aiMessages.appendChild(
+        buildAssistantCard(state.ai.streamingText || "", true)
+      );
+    }
+
+    el.aiMessages.scrollTop = el.aiMessages.scrollHeight;
   }
 
   function renderAll() {
@@ -1107,6 +1900,8 @@
       renderMediaDrawer();
     } else if (state.activeDrawer === "downloads") {
       renderDownloads();
+    } else if (state.activeDrawer === "ai") {
+      renderAiPanel();
     }
   }
 
@@ -1116,6 +1911,7 @@
   function updateDrawerUI() {
     const isOpen = state.activeDrawer !== null;
     el.drawer.classList.toggle("hidden", !isOpen);
+    el.drawer.classList.toggle("is-ai-tall", state.activeDrawer === "ai");
     el.drawer.setAttribute("aria-hidden", String(!isOpen));
 
     const panels = {
@@ -1125,6 +1921,7 @@
       downloads: { panel: el.panelDownloads, btn: el.btnPanelDownloads },
       extensions: { panel: el.panelExtensions, btn: el.btnPanelExtensions },
       settings: { panel: el.panelSettings, btn: el.btnPanelSettings },
+      ai: { panel: el.panelAi, btn: el.btnPanelAi },
     };
 
     for (const [key, { panel, btn }] of Object.entries(panels)) {
@@ -1136,14 +1933,17 @@
     }
   }
 
-  function openDrawer(name) {
-    if (state.activeDrawer === name) {
+  function openDrawer(name, forceOpen) {
+    if (!forceOpen && state.activeDrawer === name) {
       closeDrawer();
       return;
     }
+    const alreadyOpen = state.activeDrawer === name;
     state.activeDrawer = name;
     updateDrawerUI();
-    sendCommand("SetDrawerOpen", { open: true, panel_height: DRAWER_PANEL_HEIGHT });
+    const panelHeight =
+      name === "ai" ? AI_DRAWER_PANEL_HEIGHT : DRAWER_PANEL_HEIGHT;
+    sendCommand("SetDrawerOpen", { open: true, panel_height: panelHeight });
 
     if (name === "bookmarks") {
       sendCommand("GetBookmarks");
@@ -1163,7 +1963,16 @@
       sendCommand("GetExtensions");
       renderExtensions();
     } else if (name === "settings") {
+      sendCommand("AiGetProvidersState");
       renderSettings();
+    } else if (name === "ai") {
+      if (!alreadyOpen && !state.ai.loadedConversations) {
+        sendCommand("AiListConversations");
+      }
+      renderAiPanel();
+      if (el.aiPromptInput) {
+        el.aiPromptInput.focus();
+      }
     }
   }
 
@@ -1256,9 +2065,153 @@
         break;
       case "OpenPanel":
         if (payload && payload.panel && state.activeDrawer !== payload.panel) {
-          openDrawer(payload.panel);
+          openDrawer(payload.panel, true);
         }
         break;
+      case "AiPanelOpened":
+        if (payload && payload.prefill) {
+          openDrawer("ai", true);
+          if (el.aiPromptInput) {
+            el.aiPromptInput.value = payload.prefill;
+            el.aiPromptInput.focus();
+          }
+        } else {
+          openDrawer("ai");
+        }
+        break;
+      case "AiConversationsUpdated":
+        state.ai.conversations = Array.isArray(payload.conversations)
+          ? payload.conversations
+          : [];
+        state.ai.loadedConversations = true;
+        if (payload.active_id !== undefined && payload.active_id !== null) {
+          state.ai.activeConversationId = payload.active_id;
+        } else if (
+          state.ai.activeConversationId === null &&
+          state.ai.conversations.length > 0
+        ) {
+          state.ai.activeConversationId = state.ai.conversations[0].id;
+        } else if (state.ai.conversations.length === 0) {
+          state.ai.activeConversationId = null;
+          state.ai.messages = [];
+        }
+        renderAiPanel();
+        break;
+      case "AiMessagesLoaded":
+        if (payload && typeof payload.conversation_id === "number") {
+          state.ai.activeConversationId = payload.conversation_id;
+          state.ai.messages = Array.isArray(payload.messages)
+            ? payload.messages
+            : [];
+          state.ai.error = null;
+          renderAiPanel();
+        }
+        break;
+      case "AiStreamChunk":
+        if (payload && typeof payload.delta === "string") {
+          state.ai.isStreaming = true;
+          state.ai.streamingConversationId =
+            typeof payload.conversation_id === "number"
+              ? payload.conversation_id
+              : state.ai.activeConversationId;
+          state.ai.streamingText += payload.delta;
+          state.ai.error = null;
+          renderAiPanel();
+        }
+        break;
+      case "AiStreamDone":
+        if (payload) {
+          const fullText =
+            typeof payload.full_text === "string"
+              ? payload.full_text
+              : state.ai.streamingText;
+          if (
+            fullText &&
+            typeof payload.conversation_id === "number" &&
+            payload.conversation_id === state.ai.activeConversationId
+          ) {
+            state.ai.messages = [
+              ...state.ai.messages,
+              {
+                id: Date.now(),
+                conversation_id: payload.conversation_id,
+                role: "assistant",
+                content: fullText,
+                created_at: String(Math.floor(Date.now() / 1000)),
+              },
+            ];
+          }
+        }
+        state.ai.isStreaming = false;
+        state.ai.streamingConversationId = null;
+        state.ai.streamingText = "";
+        renderAiPanel();
+        break;
+      case "AiStreamError":
+        state.ai.isStreaming = false;
+        state.ai.streamingConversationId = null;
+        state.ai.streamingText = "";
+        state.ai.error =
+          (payload && payload.error) || "AI request failed.";
+        renderAiPanel();
+        break;
+      case "AiProvidersState": {
+        const activeProv = (payload && payload.active_provider) || "gemini";
+        state.active_ai_provider = activeProv;
+        const list = Array.isArray(payload && payload.providers) ? payload.providers : [];
+        for (const item of list) {
+          if (item && item.provider) {
+            state.aiConfig.providers[item.provider] = item;
+          }
+        }
+        const activeCfg = getAiProviderConfig(activeProv);
+        state.active_ai_model = activeCfg.selected_model || "";
+
+        if (state.aiConfig.clearApiKeyAfterSave && el.settingAiApiKey) {
+          el.settingAiApiKey.value = "";
+          state.aiConfig.clearApiKeyAfterSave = false;
+        }
+
+        if (!state.aiConfig.initializedFromBackend) {
+          state.aiConfig.initializedFromBackend = true;
+          loadAiProviderIntoForm(activeProv, false);
+        } else {
+          renderAiSettings();
+        }
+        renderAiPanel();
+        break;
+      }
+      case "AiModelsDiscovered": {
+        state.aiConfig.discovering = false;
+        const prov = (payload && payload.provider) || state.aiConfig.selectedProvider || "gemini";
+        const models = Array.isArray(payload && payload.models) ? payload.models : [];
+        state.aiConfig.discoveredModelsByProvider[prov] = models;
+
+        if (payload && payload.error) {
+          state.aiConfig.discoverIsError = true;
+          state.aiConfig.discoverStatus = payload.error;
+        } else {
+          state.aiConfig.discoverIsError = false;
+          state.aiConfig.discoverStatus =
+            models.length > 0
+              ? `Tìm thấy ${models.length} models`
+              : "Không tìm thấy model phù hợp — có thể nhập tay bên dưới";
+
+          const cfg = getAiProviderConfig(prov);
+          const customTyped = el.settingAiCustomModel ? el.settingAiCustomModel.value.trim() : "";
+          if (
+            prov === state.aiConfig.selectedProvider &&
+            models.length > 0 &&
+            !(cfg.selected_model || "").trim() &&
+            !customTyped &&
+            el.settingAiModelSelect
+          ) {
+            el.settingAiModelSelect.value = models[0].id;
+          }
+        }
+        renderAiSettings();
+        break;
+      }
       case "FindBarState": {
         const wasOpen = Boolean(state.findBar && state.findBar.open);
         state.findBar = {
@@ -1620,8 +2573,187 @@
           handleStandaloneCommand("SetZoom", { direction: "reset" });
         } else if (payload && payload.action === "new_incognito_window") {
           handleStandaloneCommand("NewIncognitoWindow");
+        } else if (payload && payload.action === "toggle_ai_panel") {
+          openDrawer("ai");
         }
         break;
+      case "AiListConversations":
+        renderAiPanel();
+        break;
+      case "AiNewConversation": {
+        const id = -Date.now();
+        const conv = {
+          id,
+          title: "New Chat",
+          provider: state.active_ai_provider || "gemini",
+          model: state.active_ai_model || "preview",
+          created_at: String(Math.floor(Date.now() / 1000)),
+          updated_at: String(Math.floor(Date.now() / 1000)),
+        };
+        state.ai.conversations.unshift(conv);
+        state.ai.activeConversationId = id;
+        state.ai.messages = [];
+        state.ai.loadedConversations = true;
+        renderAiPanel();
+        break;
+      }
+      case "AiSelectConversation": {
+        state.ai.activeConversationId = payload ? payload.id : null;
+        state.ai.messages = [];
+        renderAiPanel();
+        break;
+      }
+      case "AiDeleteConversation": {
+        const targetId = payload ? payload.id : null;
+        state.ai.conversations = state.ai.conversations.filter(
+          (c) => c.id !== targetId
+        );
+        state.ai.activeConversationId =
+          state.ai.conversations.length > 0
+            ? state.ai.conversations[0].id
+            : null;
+        state.ai.messages = [];
+        renderAiPanel();
+        break;
+      }
+      case "AiSearch":
+      case "AiSendMessage": {
+        const text =
+          payload && (payload.prompt || payload.query)
+            ? String(payload.prompt || payload.query).trim()
+            : "";
+        if (!text) break;
+        if (state.ai.activeConversationId === null || type === "AiSearch") {
+          const id = -Date.now();
+          state.ai.conversations.unshift({
+            id,
+            title: text.slice(0, 48),
+            provider: state.active_ai_provider || "gemini",
+            model: state.active_ai_model || "preview",
+            created_at: String(Math.floor(Date.now() / 1000)),
+            updated_at: String(Math.floor(Date.now() / 1000)),
+          });
+          state.ai.activeConversationId = id;
+          state.ai.messages = [];
+        }
+        state.ai.messages.push({
+          id: Date.now(),
+          conversation_id: state.ai.activeConversationId,
+          role: "user",
+          content: text,
+          created_at: String(Math.floor(Date.now() / 1000)),
+        });
+        state.ai.messages.push({
+          id: Date.now() + 1,
+          conversation_id: state.ai.activeConversationId,
+          role: "assistant",
+          content:
+            "### Preview Mode\n\nConfigured in BrowserRust AI Assistant (`" +
+            (state.active_ai_provider || "gemini") +
+            "`).\n\n```rust\nprintln!(\"Safe Markdown DOM Renderer\");\n```",
+          created_at: String(Math.floor(Date.now() / 1000)),
+        });
+        state.ai.loadedConversations = true;
+        renderAiPanel();
+        break;
+      }
+      case "AiStopStream":
+        state.ai.isStreaming = false;
+        state.ai.streamingConversationId = null;
+        state.ai.streamingText = "";
+        renderAiPanel();
+        break;
+      case "AiGetProvidersState":
+        handleBrowserEvent({
+          type: "AiProvidersState",
+          payload: {
+            active_provider: state.active_ai_provider,
+            providers: Object.values(state.aiConfig.providers),
+          },
+        });
+        break;
+      case "AiSetActiveProvider":
+        if (payload && payload.provider && state.aiConfig.providers[payload.provider]) {
+          handleBrowserEvent({
+            type: "AiProvidersState",
+            payload: {
+              active_provider: payload.provider,
+              providers: Object.values(state.aiConfig.providers),
+            },
+          });
+        }
+        break;
+      case "AiSaveProviderConfig":
+        if (payload && payload.provider) {
+          const prev = getAiProviderConfig(payload.provider);
+          const rawKey = payload.api_key ? String(payload.api_key).trim() : "";
+          const masked = rawKey
+            ? rawKey.length <= 4
+              ? "••••"
+              : `${rawKey.slice(0, 3)}••••${rawKey.slice(-4)}`
+            : prev.masked_key;
+          state.aiConfig.providers[payload.provider] = {
+            provider: payload.provider,
+            base_url: payload.base_url || prev.base_url,
+            masked_key: masked,
+            has_key: Boolean(masked),
+            selected_model: payload.model || "",
+            updated_at: String(Math.floor(Date.now() / 1000)),
+          };
+          handleBrowserEvent({
+            type: "AiProvidersState",
+            payload: {
+              active_provider: payload.set_active ? payload.provider : state.active_ai_provider,
+              providers: Object.values(state.aiConfig.providers),
+            },
+          });
+        }
+        break;
+      case "AiClearProviderKey":
+        if (payload && payload.provider) {
+          const prev = getAiProviderConfig(payload.provider);
+          state.aiConfig.providers[payload.provider] = {
+            ...prev,
+            masked_key: "",
+            has_key: false,
+            updated_at: String(Math.floor(Date.now() / 1000)),
+          };
+          handleBrowserEvent({
+            type: "AiProvidersState",
+            payload: {
+              active_provider: state.active_ai_provider,
+              providers: Object.values(state.aiConfig.providers),
+            },
+          });
+        }
+        break;
+      case "AiDiscoverModels": {
+        const prov = (payload && payload.provider) || "gemini";
+        const defaults = {
+          gemini: [
+            { id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro", provider: "gemini" },
+            { id: "gemini-2.5-flash", display_name: "Gemini 2.5 Flash", provider: "gemini" },
+          ],
+          claude: [
+            { id: "claude-sonnet-4-20250514", display_name: "Claude Sonnet 4", provider: "claude" },
+            { id: "claude-3-5-haiku-20241022", display_name: "Claude 3.5 Haiku", provider: "claude" },
+          ],
+          agnes: [{ id: "agnes-chat", display_name: "agnes-chat", provider: "agnes" }],
+          openai: [
+            { id: "gpt-4o", display_name: "gpt-4o", provider: "openai" },
+            { id: "gpt-4o-mini", display_name: "gpt-4o-mini", provider: "openai" },
+          ],
+        };
+        handleBrowserEvent({
+          type: "AiModelsDiscovered",
+          payload: {
+            provider: prov,
+            models: defaults[prov] || [],
+            error: null,
+          },
+        });
+        break;
+      }
       case "NewIncognitoWindow":
         state.is_incognito = !state.is_incognito;
         renderAll();
@@ -1686,9 +2818,75 @@
       if (key === "r") return "hard_reload";
       if (key === "i") return "open_dev_tools";
       if (key === "n") return "new_incognito_window";
+      if (key === "a") return "toggle_ai_panel";
     }
 
     return null;
+  }
+
+  function parseOmniboxAiQuery(rawInput) {
+    const trimmed = String(rawInput || "").trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("? ")) {
+      return { matched: true, query: trimmed.slice(2).trim() };
+    }
+    if (lower === "?") {
+      return { matched: true, query: "" };
+    }
+    if (lower.startsWith("@ai ")) {
+      return { matched: true, query: trimmed.slice(4).trim() };
+    }
+    if (lower === "@ai") {
+      return { matched: true, query: "" };
+    }
+    return { matched: false, query: trimmed };
+  }
+
+  function submitAiSearch(query) {
+    const clean = String(query || "").trim();
+    openDrawer("ai", true);
+    if (!clean) {
+      if (el.aiPromptInput) el.aiPromptInput.focus();
+      return;
+    }
+    state.ai.error = null;
+    state.ai.streamingText = "";
+    state.ai.isStreaming = true;
+    state.ai.streamingConversationId = null;
+    renderAiPanel();
+    sendCommand("AiSearch", { query: clean });
+  }
+
+  function submitAiChatPrompt(overridePrompt, forceContext) {
+    const raw =
+      typeof overridePrompt === "string"
+        ? overridePrompt
+        : el.aiPromptInput
+        ? el.aiPromptInput.value
+        : "";
+    const prompt = raw.trim();
+    if (!prompt || state.ai.isStreaming) return;
+
+    const includePageContext =
+      typeof forceContext === "boolean"
+        ? forceContext
+        : Boolean(el.aiIncludeContext && el.aiIncludeContext.checked);
+
+    if (typeof overridePrompt !== "string" && el.aiPromptInput) {
+      el.aiPromptInput.value = "";
+    }
+
+    state.ai.error = null;
+    state.ai.streamingText = "";
+    state.ai.isStreaming = true;
+    state.ai.streamingConversationId = state.ai.activeConversationId;
+    renderAiPanel();
+
+    sendCommand("AiSendMessage", {
+      conversation_id: state.ai.activeConversationId,
+      prompt,
+      include_page_context: includePageContext,
+    });
   }
 
   // ===========================
@@ -1715,9 +2913,36 @@
       e.preventDefault();
       const input = el.omniboxInput.value.trim();
       if (!input) return;
+      const aiParsed = parseOmniboxAiQuery(input);
       el.omniboxInput.blur();
+      if (aiParsed.matched) {
+        submitAiSearch(aiParsed.query);
+        return;
+      }
       sendCommand("Navigate", { input });
     });
+
+    if (el.btnOmniboxAi) {
+      el.btnOmniboxAi.addEventListener("click", () => {
+        const raw = el.omniboxInput ? el.omniboxInput.value.trim() : "";
+        const currentUrl = (state.current_url || "").trim();
+        const aiParsed = parseOmniboxAiQuery(raw);
+        const query = aiParsed.matched ? aiParsed.query : raw;
+
+        if (query && raw !== currentUrl && raw !== "about:blank") {
+          el.omniboxInput.blur();
+          submitAiSearch(query);
+        } else {
+          openDrawer("ai", true);
+          if (el.aiIncludeContext) {
+            el.aiIncludeContext.checked = true;
+          }
+          if (el.aiPromptInput) {
+            el.aiPromptInput.focus();
+          }
+        }
+      });
+    }
 
     el.omniboxInput.addEventListener("focus", () => {
       el.omniboxInput.select();
@@ -1848,6 +3073,81 @@
       );
     }
     el.btnPanelSettings.addEventListener("click", () => openDrawer("settings"));
+    if (el.btnPanelAi) {
+      el.btnPanelAi.addEventListener("click", () => openDrawer("ai"));
+    }
+
+    if (el.aiActiveBadge) {
+      el.aiActiveBadge.addEventListener("click", () => {
+        openDrawer("settings", true);
+        if (el.settingAiSection) {
+          el.settingAiSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        if (el.settingAiProvider) {
+          el.settingAiProvider.focus();
+        }
+      });
+    }
+
+    if (el.aiConversationSelect) {
+      el.aiConversationSelect.addEventListener("change", () => {
+        const val = el.aiConversationSelect.value;
+        if (!val) return;
+        const id = Number(val);
+        if (Number.isFinite(id)) {
+          sendCommand("AiSelectConversation", { id });
+        }
+      });
+    }
+
+    if (el.btnAiNewChat) {
+      el.btnAiNewChat.addEventListener("click", () => {
+        state.ai.error = null;
+        sendCommand("AiNewConversation");
+      });
+    }
+
+    if (el.btnAiDeleteChat) {
+      el.btnAiDeleteChat.addEventListener("click", () => {
+        if (state.ai.activeConversationId === null) return;
+        sendCommand("AiDeleteConversation", {
+          id: state.ai.activeConversationId,
+        });
+      });
+    }
+
+    if (el.btnAiSummarizePage) {
+      el.btnAiSummarizePage.addEventListener("click", () => {
+        if (el.aiIncludeContext) {
+          el.aiIncludeContext.checked = true;
+        }
+        submitAiChatPrompt(
+          "Hãy tóm tắt nội dung chính của trang web đang mở một cách ngắn gọn, rõ ràng.",
+          true
+        );
+      });
+    }
+
+    if (el.btnAiSend) {
+      el.btnAiSend.addEventListener("click", () => {
+        submitAiChatPrompt();
+      });
+    }
+
+    if (el.btnAiStop) {
+      el.btnAiStop.addEventListener("click", () => {
+        sendCommand("AiStopStream");
+      });
+    }
+
+    if (el.aiPromptInput) {
+      el.aiPromptInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          submitAiChatPrompt();
+        }
+      });
+    }
 
     document.querySelectorAll("[data-close-drawer]").forEach((btn) => {
       btn.addEventListener("click", closeDrawer);
@@ -1990,6 +3290,113 @@
       });
     }
 
+    if (el.settingAiProvider) {
+      el.settingAiProvider.addEventListener("change", () => {
+        clearTimeout(aiDiscoverTimer);
+        const provider = el.settingAiProvider.value;
+        loadAiProviderIntoForm(provider, false);
+        sendCommand("AiSetActiveProvider", { provider });
+        const cfg = getAiProviderConfig(provider);
+        const baseUrl = el.settingAiBaseUrl ? el.settingAiBaseUrl.value : cfg.base_url;
+        if (cfg.has_key || isLoopbackHttpUrl(baseUrl)) {
+          scheduleAiModelDiscovery();
+        }
+      });
+    }
+
+    if (el.settingAiBaseUrl) {
+      el.settingAiBaseUrl.addEventListener("input", () => {
+        scheduleAiModelDiscovery();
+      });
+    }
+
+    if (el.btnAiResetUrl) {
+      el.btnAiResetUrl.addEventListener("click", () => {
+        const provider = state.aiConfig.selectedProvider || "gemini";
+        if (el.settingAiBaseUrl) {
+          el.settingAiBaseUrl.value = AI_DEFAULT_BASE_URLS[provider] || "";
+        }
+        state.aiConfig.urlError = "";
+        renderAiSettings();
+        scheduleAiModelDiscovery();
+      });
+    }
+
+    if (el.settingAiApiKey) {
+      el.settingAiApiKey.addEventListener("input", () => {
+        renderAiSettings();
+        scheduleAiModelDiscovery();
+      });
+    }
+
+    if (el.btnAiClearKey) {
+      el.btnAiClearKey.addEventListener("click", () => {
+        clearTimeout(aiDiscoverTimer);
+        const provider = state.aiConfig.selectedProvider || "gemini";
+        if (el.settingAiApiKey) {
+          el.settingAiApiKey.value = "";
+        }
+        state.aiConfig.discoverStatus = "";
+        state.aiConfig.discoverIsError = false;
+        sendCommand("AiClearProviderKey", { provider });
+        renderAiSettings();
+      });
+    }
+
+    if (el.btnAiDiscoverModels) {
+      el.btnAiDiscoverModels.addEventListener("click", () => {
+        clearTimeout(aiDiscoverTimer);
+        triggerAiModelDiscovery(false);
+      });
+    }
+
+    if (el.settingAiModelSelect) {
+      el.settingAiModelSelect.addEventListener("change", () => {
+        if (el.settingAiModelSelect.value === "__custom__") {
+          if (el.settingAiCustomModel) {
+            el.settingAiCustomModel.focus();
+          }
+        } else if (el.settingAiCustomModel) {
+          el.settingAiCustomModel.value = "";
+        }
+      });
+    }
+
+    if (el.settingAiCustomModel) {
+      el.settingAiCustomModel.addEventListener("input", () => {
+        if (el.settingAiCustomModel.value.trim() && el.settingAiModelSelect) {
+          el.settingAiModelSelect.value = "__custom__";
+        }
+      });
+    }
+
+    if (el.btnAiSaveConfig) {
+      el.btnAiSaveConfig.addEventListener("click", () => {
+        const provider = state.aiConfig.selectedProvider || "gemini";
+        const rawUrl = el.settingAiBaseUrl ? el.settingAiBaseUrl.value : "";
+        const validation = validateAiBaseUrlClient(rawUrl);
+        if (!validation.ok) {
+          state.aiConfig.urlError = validation.error;
+          renderAiSettings();
+          showToast(validation.error);
+          return;
+        }
+        state.aiConfig.urlError = "";
+        const typedKey = el.settingAiApiKey ? el.settingAiApiKey.value.trim() : "";
+        const model = resolveEffectiveAiModel();
+        state.aiConfig.clearApiKeyAfterSave = Boolean(typedKey);
+
+        sendCommand("AiSaveProviderConfig", {
+          provider,
+          base_url: validation.normalized,
+          api_key: typedKey || null,
+          model,
+          set_active: true,
+        });
+        showToast(`Đã lưu cấu hình ${formatAiProviderDisplay(provider)}`);
+      });
+    }
+
     // Global keyboard shortcuts (Layer 1: Top Chrome focused)
     window.addEventListener("keydown", (e) => {
       const action = resolveShortcut(e);
@@ -2034,5 +3441,6 @@
     bindEvents();
     renderAll();
     sendCommand("Ready");
+    sendCommand("AiGetProvidersState");
   });
 })();

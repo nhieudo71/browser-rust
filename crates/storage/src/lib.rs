@@ -1,21 +1,25 @@
-//! SQLite persistence layer for BrowserRust (bookmarks, history, settings).
+//! SQLite persistence layer for BrowserRust (bookmarks, history, settings, DPAPI BYOK AI).
 
+pub mod crypto;
 pub mod models;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use thiserror::Error;
 
 pub use models::{
-    Bookmark, BrowserSettings, DEFAULT_DOWNLOAD_THREADS, DEFAULT_MIN_IMAGE_BYTES,
-    DEFAULT_TRANSLATE_TARGET_LANG, DownloadEntry, DownloadState, ExtensionKind, ExtensionRecord,
-    HistoryEntry, MAX_DOWNLOAD_THREADS, MAX_MIN_IMAGE_BYTES, MIN_DOWNLOAD_THREADS,
-    SUPPORTED_TRANSLATE_LANGS, SearchEngineId, clamp_download_threads, clamp_min_image_bytes,
-    is_supported_translate_lang,
+    AiConversationRecord, AiMessageRecord, AiProviderPublicConfig, AiProviderSecretConfig,
+    Bookmark, BrowserSettings, DEFAULT_AI_PROVIDER, DEFAULT_DOWNLOAD_THREADS,
+    DEFAULT_MIN_IMAGE_BYTES, DEFAULT_TRANSLATE_TARGET_LANG, DownloadEntry, DownloadState,
+    ExtensionKind, ExtensionRecord, HistoryEntry, MAX_DOWNLOAD_THREADS, MAX_MIN_IMAGE_BYTES,
+    MIN_DOWNLOAD_THREADS, SUPPORTED_AI_PROVIDERS, SUPPORTED_TRANSLATE_LANGS, SearchEngineId,
+    clamp_download_threads, clamp_min_image_bytes, default_ai_provider_base_url,
+    is_supported_ai_provider, is_supported_translate_lang, mask_secret_key,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -67,6 +71,7 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('min_image_bytes', '4096');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('unlock_copy_default', 'false');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('floating_video_button', 'true');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('translate_target_lang', 'vi');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('active_ai_provider', 'gemini');
 
 CREATE TABLE IF NOT EXISTS extensions (
     id           TEXT PRIMARY KEY,
@@ -87,6 +92,42 @@ CREATE TABLE IF NOT EXISTS extension_storage (
     PRIMARY KEY (extension_id, key),
     FOREIGN KEY (extension_id) REFERENCES extensions(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS ai_providers (
+    provider       TEXT PRIMARY KEY,
+    base_url       TEXT NOT NULL,
+    api_key_enc    BLOB,
+    selected_model TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL
+);
+
+UPDATE ai_providers
+SET base_url = 'https://apihub.agnes-ai.com/v1'
+WHERE provider = 'agnes' AND base_url = 'https://api.agnes.ai/v1';
+
+CREATE TABLE IF NOT EXISTS ai_conversations (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    title      TEXT NOT NULL,
+    provider   TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_updated_at
+    ON ai_conversations (updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS ai_messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    role            TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES ai_conversations(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation_id
+    ON ai_messages (conversation_id, id ASC);
 "#;
 
 /// Errors returned by the `storage` crate.
@@ -100,6 +141,8 @@ pub enum StorageError {
     LockPoisoned,
     #[error("Invalid setting value for `{key}`: {value}")]
     InvalidSetting { key: String, value: String },
+    #[error("DPAPI crypto error: {0}")]
+    Crypto(String),
 }
 
 /// Thread-safe SQLite persistence store for bookmarks, history, and settings.
@@ -443,7 +486,8 @@ impl Storage {
                 'min_image_bytes',
                 'unlock_copy_default',
                 'floating_video_button',
-                'translate_target_lang'
+                'translate_target_lang',
+                'active_ai_provider'
             )",
         )?;
         let mut settings = BrowserSettings::default();
@@ -502,6 +546,14 @@ impl Storage {
                         return Err(StorageError::InvalidSetting { key, value });
                     }
                 }
+                "active_ai_provider" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if is_supported_ai_provider(&normalized) {
+                        settings.active_ai_provider = normalized;
+                    } else {
+                        return Err(StorageError::InvalidSetting { key, value });
+                    }
+                }
                 _ => {}
             }
         }
@@ -553,6 +605,12 @@ impl Storage {
             });
         }
         self.upsert_setting("translate_target_lang", trimmed)
+    }
+
+    /// Persists the active BYOK AI provider after allowlist validation (`gemini | claude | agnes | openai`).
+    pub fn set_active_ai_provider(&self, provider: &str) -> Result<(), StorageError> {
+        let normalized = normalize_ai_provider(provider)?;
+        self.upsert_setting("active_ai_provider", &normalized)
     }
 
     /// Persists filter list metadata (`filters_last_updated` and `filters_rule_count`).
@@ -723,6 +781,402 @@ impl Storage {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // BYOK AI Provider Config (Windows DPAPI at rest, masked-only UI DTOs)
+    // -------------------------------------------------------------------------
+
+    fn default_ai_provider_public(provider: &str) -> AiProviderPublicConfig {
+        AiProviderPublicConfig {
+            provider: provider.to_string(),
+            base_url: default_ai_provider_base_url(provider).to_string(),
+            masked_key: String::new(),
+            has_key: false,
+            selected_model: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn build_public_provider_config(
+        provider: String,
+        base_url: String,
+        api_key_enc: Option<&[u8]>,
+        selected_model: String,
+        updated_at: String,
+    ) -> Result<AiProviderPublicConfig, StorageError> {
+        let (masked_key, has_key) = match api_key_enc {
+            Some(blob) if !blob.is_empty() => {
+                let plain = crypto::decrypt_secret(blob)?;
+                let masked = mask_secret_key(&plain);
+                let has = !masked.is_empty();
+                (masked, has)
+            }
+            _ => (String::new(), false),
+        };
+        Ok(AiProviderPublicConfig {
+            provider,
+            base_url,
+            masked_key,
+            has_key,
+            selected_model,
+            updated_at,
+        })
+    }
+
+    /// Saves a BYOK AI provider configuration, encrypting non-empty API keys with Windows DPAPI.
+    ///
+    /// - `new_api_key == Some(k)` (non-empty): encrypts `k` via `crypto::encrypt_secret` into `api_key_enc`.
+    /// - `new_api_key == Some("")` (empty/whitespace): clears `api_key_enc` to `NULL`.
+    /// - `new_api_key == None`: preserves any existing `api_key_enc` blob while updating `base_url` and `selected_model`.
+    pub fn save_ai_provider_config(
+        &self,
+        provider: &str,
+        base_url: &str,
+        new_api_key: Option<&str>,
+        selected_model: &str,
+    ) -> Result<AiProviderPublicConfig, StorageError> {
+        let provider = normalize_ai_provider(provider)?;
+        let trimmed_url = base_url.trim();
+        let final_url = if trimmed_url.is_empty() {
+            default_ai_provider_base_url(&provider).to_string()
+        } else {
+            trimmed_url.trim_end_matches('/').to_string()
+        };
+        let final_model = selected_model.trim().to_string();
+        let updated_at = Self::now_unix_secs().to_string();
+
+        let conn = self.lock_conn()?;
+        match new_api_key {
+            Some(raw_key) if !raw_key.trim().is_empty() => {
+                let key = raw_key.trim();
+                let encrypted = crypto::encrypt_secret(key)?;
+                conn.execute(
+                    "INSERT INTO ai_providers (provider, base_url, api_key_enc, selected_model, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(provider) DO UPDATE SET
+                         base_url = excluded.base_url,
+                         api_key_enc = excluded.api_key_enc,
+                         selected_model = excluded.selected_model,
+                         updated_at = excluded.updated_at",
+                    params![provider, final_url, encrypted, final_model, updated_at],
+                )?;
+                let masked = mask_secret_key(key);
+                Ok(AiProviderPublicConfig {
+                    provider,
+                    base_url: final_url,
+                    has_key: !masked.is_empty(),
+                    masked_key: masked,
+                    selected_model: final_model,
+                    updated_at,
+                })
+            }
+            Some(_) => {
+                conn.execute(
+                    "INSERT INTO ai_providers (provider, base_url, api_key_enc, selected_model, updated_at)
+                     VALUES (?1, ?2, NULL, ?3, ?4)
+                     ON CONFLICT(provider) DO UPDATE SET
+                         base_url = excluded.base_url,
+                         api_key_enc = NULL,
+                         selected_model = excluded.selected_model,
+                         updated_at = excluded.updated_at",
+                    params![provider, final_url, final_model, updated_at],
+                )?;
+                Ok(AiProviderPublicConfig {
+                    provider,
+                    base_url: final_url,
+                    masked_key: String::new(),
+                    has_key: false,
+                    selected_model: final_model,
+                    updated_at,
+                })
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO ai_providers (provider, base_url, api_key_enc, selected_model, updated_at)
+                     VALUES (?1, ?2, NULL, ?3, ?4)
+                     ON CONFLICT(provider) DO UPDATE SET
+                         base_url = excluded.base_url,
+                         selected_model = excluded.selected_model,
+                         updated_at = excluded.updated_at",
+                    params![provider, final_url, final_model, updated_at],
+                )?;
+                let existing_enc: Option<Vec<u8>> = conn
+                    .query_row(
+                        "SELECT api_key_enc FROM ai_providers WHERE provider = ?1",
+                        params![provider],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                Self::build_public_provider_config(
+                    provider,
+                    final_url,
+                    existing_enc.as_deref(),
+                    final_model,
+                    updated_at,
+                )
+            }
+        }
+    }
+
+    /// Returns the UI-safe masked configuration for `provider`, falling back to provider defaults
+    /// if no configuration has been saved yet.
+    pub fn get_ai_provider_config_masked(
+        &self,
+        provider: &str,
+    ) -> Result<AiProviderPublicConfig, StorageError> {
+        let provider = normalize_ai_provider(provider)?;
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, Option<Vec<u8>>, String, String)> = conn
+            .query_row(
+                "SELECT provider, base_url, api_key_enc, selected_model, updated_at
+                 FROM ai_providers
+                 WHERE provider = ?1",
+                params![provider],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        match row {
+            Some((prov, base_url, enc, selected_model, updated_at)) => {
+                Self::build_public_provider_config(
+                    prov,
+                    base_url,
+                    enc.as_deref(),
+                    selected_model,
+                    updated_at,
+                )
+            }
+            None => Ok(Self::default_ai_provider_public(&provider)),
+        }
+    }
+
+    /// Lists UI-safe masked configurations for all supported providers (`gemini`, `claude`, `agnes`, `openai`),
+    /// pre-populated with defaults for any provider not yet saved.
+    pub fn list_ai_provider_configs_masked(&self) -> Result<Vec<AiProviderPublicConfig>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT provider, base_url, api_key_enc, selected_model, updated_at
+             FROM ai_providers",
+        )?;
+        let mut saved: HashMap<String, AiProviderPublicConfig> = HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let prov: String = row.get(0)?;
+            let base_url: String = row.get(1)?;
+            let enc: Option<Vec<u8>> = row.get(2)?;
+            let selected_model: String = row.get(3)?;
+            let updated_at: String = row.get(4)?;
+            let config = Self::build_public_provider_config(
+                prov.clone(),
+                base_url,
+                enc.as_deref(),
+                selected_model,
+                updated_at,
+            )?;
+            saved.insert(prov, config);
+        }
+
+        let mut result = Vec::with_capacity(SUPPORTED_AI_PROVIDERS.len());
+        for &provider in SUPPORTED_AI_PROVIDERS {
+            if let Some(cfg) = saved.remove(provider) {
+                result.push(cfg);
+            } else {
+                result.push(Self::default_ai_provider_public(provider));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Backend-only getter returning the decrypted API key and configuration for `provider`.
+    ///
+    /// Returns `Ok(None)` if `provider` has not been configured in `ai_providers`.
+    /// Never forward this struct to UI/IPC layers.
+    pub fn get_ai_provider_secret(
+        &self,
+        provider: &str,
+    ) -> Result<Option<AiProviderSecretConfig>, StorageError> {
+        let provider = normalize_ai_provider(provider)?;
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, Option<Vec<u8>>, String)> = conn
+            .query_row(
+                "SELECT provider, base_url, api_key_enc, selected_model
+                 FROM ai_providers
+                 WHERE provider = ?1",
+                params![provider],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        match row {
+            Some((prov, base_url, enc, selected_model)) => {
+                let api_key = match enc {
+                    Some(blob) if !blob.is_empty() => crypto::decrypt_secret(&blob)?,
+                    _ => String::new(),
+                };
+                Ok(Some(AiProviderSecretConfig {
+                    provider: prov,
+                    base_url,
+                    api_key,
+                    selected_model,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // AI Conversations & Messages CRUD
+    // -------------------------------------------------------------------------
+
+    fn map_ai_conversation(row: &Row<'_>) -> rusqlite::Result<AiConversationRecord> {
+        Ok(AiConversationRecord {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            provider: row.get(2)?,
+            model: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    }
+
+    fn map_ai_message(row: &Row<'_>) -> rusqlite::Result<AiMessageRecord> {
+        Ok(AiMessageRecord {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            role: row.get(2)?,
+            content: row.get(3)?,
+            created_at: row.get(4)?,
+        })
+    }
+
+    /// Creates a new persisted AI conversation thread.
+    pub fn create_ai_conversation(
+        &self,
+        title: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<AiConversationRecord, StorageError> {
+        let provider = normalize_ai_provider(provider)?;
+        let trimmed_title = title.trim();
+        let final_title = if trimmed_title.is_empty() {
+            "New Chat"
+        } else {
+            trimmed_title
+        };
+        let final_model = model.trim();
+        let now = Self::now_unix_secs().to_string();
+
+        let conn = self.lock_conn()?;
+        let record = conn.query_row(
+            "INSERT INTO ai_conversations (title, provider, model, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id, title, provider, model, created_at, updated_at",
+            params![final_title, provider, final_model, now, now],
+            Self::map_ai_conversation,
+        )?;
+        Ok(record)
+    }
+
+    /// Lists all persisted AI conversations ordered most recently updated first.
+    pub fn list_ai_conversations(&self) -> Result<Vec<AiConversationRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, provider, model, created_at, updated_at
+             FROM ai_conversations
+             ORDER BY CAST(updated_at AS INTEGER) DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_ai_conversation)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Updates the title and `updated_at` timestamp of an AI conversation.
+    pub fn update_ai_conversation_title(&self, id: i64, title: &str) -> Result<bool, StorageError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let now = Self::now_unix_secs().to_string();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE ai_conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, trimmed, now],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes an AI conversation and cascades deletion to all its `ai_messages`.
+    pub fn delete_ai_conversation(&self, id: i64) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute("DELETE FROM ai_conversations WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Appends a message (`user`, `assistant`, or `system`) to `conversation_id` and updates `updated_at`.
+    pub fn append_ai_message(
+        &self,
+        conversation_id: i64,
+        role: &str,
+        content: &str,
+    ) -> Result<AiMessageRecord, StorageError> {
+        let normalized_role = role.trim().to_ascii_lowercase();
+        if !matches!(normalized_role.as_str(), "user" | "assistant" | "system") {
+            return Err(StorageError::InvalidSetting {
+                key: "ai_message.role".to_string(),
+                value: role.to_string(),
+            });
+        }
+        let now = Self::now_unix_secs().to_string();
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let msg = tx.query_row(
+            "INSERT INTO ai_messages (conversation_id, role, content, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             RETURNING id, conversation_id, role, content, created_at",
+            params![conversation_id, normalized_role, content, now],
+            Self::map_ai_message,
+        )?;
+        tx.execute(
+            "UPDATE ai_conversations SET updated_at = ?2 WHERE id = ?1",
+            params![conversation_id, now],
+        )?;
+        tx.commit()?;
+        Ok(msg)
+    }
+
+    /// Lists all messages in `conversation_id` in chronological insertion order (`id ASC`).
+    pub fn list_ai_messages(&self, conversation_id: i64) -> Result<Vec<AiMessageRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, role, content, created_at
+             FROM ai_messages
+             WHERE conversation_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], Self::map_ai_message)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+}
+
+fn normalize_ai_provider(provider: &str) -> Result<String, StorageError> {
+    let normalized = provider.trim().to_ascii_lowercase();
+    if is_supported_ai_provider(&normalized) {
+        Ok(normalized)
+    } else {
+        Err(StorageError::InvalidSetting {
+            key: "active_ai_provider".to_string(),
+            value: provider.to_string(),
+        })
     }
 }
 
@@ -910,6 +1364,7 @@ mod tests {
                 unlock_copy_default: false,
                 floating_video_button: true,
                 translate_target_lang: "vi".to_string(),
+                active_ai_provider: "gemini".to_string(),
             }
         );
 
@@ -922,6 +1377,7 @@ mod tests {
         storage.set_unlock_copy_default(true).unwrap();
         storage.set_floating_video_button(false).unwrap();
         storage.set_translate_target_lang("ja").unwrap();
+        storage.set_active_ai_provider("claude").unwrap();
 
         let updated = storage.get_settings().unwrap();
         assert_eq!(
@@ -936,6 +1392,7 @@ mod tests {
                 unlock_copy_default: true,
                 floating_video_button: false,
                 translate_target_lang: "ja".to_string(),
+                active_ai_provider: "claude".to_string(),
             }
         );
     }
@@ -1176,5 +1633,195 @@ mod tests {
         assert!(storage.remove_extension("mv3_abc").unwrap());
         assert!(storage.list_extensions().unwrap().is_empty());
         assert!(storage.get_extension_storage("mv3_abc", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn active_ai_provider_validation_and_persistence() {
+        let temp = TempDb::new("active_ai_provider");
+        {
+            let storage = Storage::open(&temp.db_path).expect("open db");
+            assert_eq!(storage.get_settings().unwrap().active_ai_provider, "gemini");
+
+            assert!(storage.set_active_ai_provider("invalid_provider").is_err());
+            assert!(storage.set_active_ai_provider("").is_err());
+            storage.set_active_ai_provider("  Agnes ").unwrap();
+            assert_eq!(storage.get_settings().unwrap().active_ai_provider, "agnes");
+        }
+
+        let reopened = Storage::open(&temp.db_path).expect("reopen db");
+        assert_eq!(reopened.get_settings().unwrap().active_ai_provider, "agnes");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ai_provider_dpapi_encryption_preserve_clear_and_masking() {
+        let temp = TempDb::new("ai_provider_dpapi");
+        let storage = Storage::open(&temp.db_path).expect("open db");
+
+        // Pre-populated defaults for all 4 providers before any save.
+        let initial_list = storage.list_ai_provider_configs_masked().unwrap();
+        assert_eq!(initial_list.len(), 4);
+        assert_eq!(initial_list[0].provider, "gemini");
+        assert_eq!(
+            initial_list[0].base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert!(!initial_list[0].has_key);
+        assert_eq!(initial_list[0].masked_key, "");
+        assert_eq!(initial_list[1].provider, "claude");
+        assert_eq!(initial_list[2].provider, "agnes");
+        assert_eq!(initial_list[3].provider, "openai");
+        assert!(storage.get_ai_provider_secret("openai").unwrap().is_none());
+
+        // Save OpenAI key via DPAPI.
+        let plaintext_key = "sk-1234567890supersecretabcd";
+        let saved = storage
+            .save_ai_provider_config(
+                "openai",
+                "https://api.openai.com/v1/",
+                Some(plaintext_key),
+                "gpt-4o",
+            )
+            .expect("save openai config");
+        assert_eq!(saved.provider, "openai");
+        assert_eq!(saved.base_url, "https://api.openai.com/v1");
+        assert!(saved.has_key);
+        assert_eq!(saved.masked_key, "sk-••••abcd");
+        assert_eq!(saved.selected_model, "gpt-4o");
+
+        // Verify raw SQLite blob is DPAPI-encrypted (plaintext bytes are NOT a subslice).
+        {
+            let conn = storage.lock_conn().unwrap();
+            let raw_blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT api_key_enc FROM ai_providers WHERE provider = 'openai'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("query raw blob");
+            assert!(!raw_blob.is_empty());
+            assert!(
+                !raw_blob
+                    .windows(plaintext_key.len())
+                    .any(|w| w == plaintext_key.as_bytes()),
+                "SQLite api_key_enc must never contain plaintext API key bytes"
+            );
+        }
+
+        // Masked getter returns masked_key only; secret getter decrypts and redacts Debug.
+        let masked = storage.get_ai_provider_config_masked("openai").unwrap();
+        assert!(masked.has_key);
+        assert_eq!(masked.masked_key, "sk-••••abcd");
+        assert!(!masked.masked_key.contains("supersecret"));
+
+        let secret = storage
+            .get_ai_provider_secret("openai")
+            .unwrap()
+            .expect("secret config exists");
+        assert_eq!(secret.api_key, plaintext_key);
+        let debug_str = format!("{secret:?}");
+        assert!(!debug_str.contains(plaintext_key));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Passing None preserves existing encrypted key while updating base_url & model.
+        let updated = storage
+            .save_ai_provider_config(
+                "openai",
+                "https://custom.proxy.example/v1",
+                None,
+                "gpt-4.1-mini",
+            )
+            .expect("update without key");
+        assert!(updated.has_key);
+        assert_eq!(updated.masked_key, "sk-••••abcd");
+        assert_eq!(updated.base_url, "https://custom.proxy.example/v1");
+        assert_eq!(updated.selected_model, "gpt-4.1-mini");
+
+        let secret_after = storage
+            .get_ai_provider_secret("openai")
+            .unwrap()
+            .expect("secret still exists");
+        assert_eq!(secret_after.api_key, plaintext_key);
+        assert_eq!(secret_after.selected_model, "gpt-4.1-mini");
+
+        // Passing Some("") clears api_key_enc to NULL.
+        let cleared = storage
+            .save_ai_provider_config(
+                "openai",
+                "https://api.openai.com/v1",
+                Some(""),
+                "gpt-4.1-mini",
+            )
+            .expect("clear key");
+        assert!(!cleared.has_key);
+        assert_eq!(cleared.masked_key, "");
+
+        {
+            let conn = storage.lock_conn().unwrap();
+            let raw_blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT api_key_enc FROM ai_providers WHERE provider = 'openai'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(raw_blob.is_none());
+        }
+        let secret_cleared = storage
+            .get_ai_provider_secret("openai")
+            .unwrap()
+            .expect("row still exists with empty key");
+        assert!(secret_cleared.api_key.is_empty());
+    }
+
+    #[test]
+    fn ai_conversations_messages_ordering_and_cascade_delete() {
+        let storage = Storage::open_in_memory().expect("in-memory db");
+
+        let c1 = storage
+            .create_ai_conversation("First Chat", "gemini", "gemini-2.5-flash")
+            .expect("create c1");
+        let c2 = storage
+            .create_ai_conversation("Second Chat", "claude", "claude-3-7-sonnet")
+            .expect("create c2");
+
+        let m1 = storage
+            .append_ai_message(c1.id, "user", "Hello AI")
+            .expect("append m1");
+        let m2 = storage
+            .append_ai_message(c1.id, "assistant", "Hello human!")
+            .expect("append m2");
+        let m3 = storage
+            .append_ai_message(c1.id, "user", "Summarize Rust")
+            .expect("append m3");
+        storage
+            .append_ai_message(c2.id, "user", "Claude question")
+            .expect("append c2 msg");
+
+        let c1_msgs = storage.list_ai_messages(c1.id).unwrap();
+        assert_eq!(c1_msgs.len(), 3);
+        assert_eq!(c1_msgs[0].id, m1.id);
+        assert_eq!(c1_msgs[0].role, "user");
+        assert_eq!(c1_msgs[0].content, "Hello AI");
+        assert_eq!(c1_msgs[1].id, m2.id);
+        assert_eq!(c1_msgs[1].role, "assistant");
+        assert_eq!(c1_msgs[2].id, m3.id);
+        assert_eq!(c1_msgs[2].content, "Summarize Rust");
+
+        let convs = storage.list_ai_conversations().unwrap();
+        assert_eq!(convs.len(), 2);
+
+        // Invalid message role rejected.
+        assert!(storage.append_ai_message(c1.id, "hacker", "nope").is_err());
+
+        // Deleting c1 cascades to c1's ai_messages while leaving c2 untouched.
+        assert!(storage.delete_ai_conversation(c1.id).unwrap());
+        assert!(!storage.delete_ai_conversation(c1.id).unwrap());
+        assert!(storage.list_ai_messages(c1.id).unwrap().is_empty());
+
+        let remaining_convs = storage.list_ai_conversations().unwrap();
+        assert_eq!(remaining_convs.len(), 1);
+        assert_eq!(remaining_convs[0].id, c2.id);
+        assert_eq!(storage.list_ai_messages(c2.id).unwrap().len(), 1);
     }
 }

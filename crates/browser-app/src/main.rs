@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adblock_interceptor;
+mod ai_manager;
 mod download_manager;
 mod filter_updater;
 mod ipc;
@@ -12,10 +13,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use adblock_core::AdblockEngine;
+use ai_core::{AiChatRequest, AiProviderKind};
 use downloader_core::{
     DownloadControl, DownloadRequest, filename_from_url, sanitize_filename, validate_http_url,
 };
@@ -106,6 +109,9 @@ struct AppState {
     floating_video_button: bool,
     translate_target_lang: String,
     next_translate_seq: u64,
+    ai_manager: ai_manager::AiManager,
+    active_ai_provider: String,
+    active_ai_model: String,
 }
 
 impl AppState {
@@ -129,6 +135,12 @@ impl AppState {
                 }
             }
         }
+
+        let active_ai_provider = settings.active_ai_provider.clone();
+        let active_ai_model = storage
+            .get_ai_provider_config_masked(&active_ai_provider)
+            .map(|c| c.selected_model)
+            .unwrap_or_default();
 
         Self {
             storage,
@@ -161,6 +173,9 @@ impl AppState {
             floating_video_button: settings.floating_video_button,
             translate_target_lang: settings.translate_target_lang,
             next_translate_seq: 1,
+            ai_manager: ai_manager::AiManager::new().expect("failed to initialize AiManager"),
+            active_ai_provider,
+            active_ai_model,
         }
     }
 
@@ -470,6 +485,114 @@ impl AppState {
     fn list_extensions(&self) -> Result<Vec<ExtensionRecord>, StorageError> {
         self.storage.list_extensions()
     }
+
+    fn sync_active_ai_state(&mut self) {
+        if let Ok(settings) = self.storage.get_settings() {
+            self.active_ai_provider = settings.active_ai_provider;
+        }
+        self.active_ai_model = self
+            .storage
+            .get_ai_provider_config_masked(&self.active_ai_provider)
+            .map(|c| c.selected_model)
+            .unwrap_or_default();
+    }
+
+    fn get_ai_providers_state(
+        &mut self,
+    ) -> Result<(String, Vec<storage::AiProviderPublicConfig>), String> {
+        self.sync_active_ai_state();
+        let providers = self
+            .storage
+            .list_ai_provider_configs_masked()
+            .map_err(|e| format!("Failed to load AI provider configs: {e}"))?;
+        Ok((self.active_ai_provider.clone(), providers))
+    }
+
+    fn save_ai_provider_config(
+        &mut self,
+        provider: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        set_active: bool,
+    ) -> Result<(String, Vec<storage::AiProviderPublicConfig>), String> {
+        let provider_kind = AiProviderKind::from_str(provider).map_err(|e| e.to_string())?;
+        let validated_url = ai_core::validate_base_url(base_url).map_err(|e| e.to_string())?;
+        let normalized_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+
+        self.storage
+            .save_ai_provider_config(
+                provider_kind.as_str(),
+                &validated_url,
+                normalized_key,
+                model.trim(),
+            )
+            .map_err(|e| format!("Failed to save AI provider config: {e}"))?;
+
+        if set_active {
+            self.storage
+                .set_active_ai_provider(provider_kind.as_str())
+                .map_err(|e| format!("Failed to set active AI provider: {e}"))?;
+        }
+
+        self.get_ai_providers_state()
+    }
+
+    fn clear_ai_provider_key(
+        &mut self,
+        provider: &str,
+    ) -> Result<(String, Vec<storage::AiProviderPublicConfig>), String> {
+        let provider_kind = AiProviderKind::from_str(provider).map_err(|e| e.to_string())?;
+        let existing = self
+            .storage
+            .get_ai_provider_config_masked(provider_kind.as_str())
+            .map_err(|e| format!("Failed to read AI provider config: {e}"))?;
+
+        self.storage
+            .save_ai_provider_config(
+                provider_kind.as_str(),
+                &existing.base_url,
+                Some(""),
+                &existing.selected_model,
+            )
+            .map_err(|e| format!("Failed to clear AI API key: {e}"))?;
+
+        self.get_ai_providers_state()
+    }
+
+    fn set_active_ai_provider(
+        &mut self,
+        provider: &str,
+    ) -> Result<(String, Vec<storage::AiProviderPublicConfig>), String> {
+        let provider_kind = AiProviderKind::from_str(provider).map_err(|e| e.to_string())?;
+        self.storage
+            .set_active_ai_provider(provider_kind.as_str())
+            .map_err(|e| format!("Failed to set active AI provider: {e}"))?;
+
+        self.get_ai_providers_state()
+    }
+
+    fn prepare_ai_model_discovery(
+        &self,
+        provider: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<(AiProviderKind, String, String), String> {
+        let provider_kind = AiProviderKind::from_str(provider).map_err(|e| e.to_string())?;
+        let validated_url = ai_core::validate_base_url(base_url).map_err(|e| e.to_string())?;
+
+        let effective_key = match api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(candidate) => candidate.to_string(),
+            None => self
+                .storage
+                .get_ai_provider_secret(provider_kind.as_str())
+                .map_err(|e| format!("Failed to decrypt saved API key: {e}"))?
+                .map(|s| s.api_key)
+                .unwrap_or_default(),
+        };
+
+        Ok((provider_kind, validated_url, effective_key))
+    }
 }
 
 fn open_download_file_with_shell(path: &Path) -> Result<(), String> {
@@ -618,6 +741,8 @@ struct BrowserWindowState {
     incognito_download_telemetry: HashMap<i64, DownloadTelemetry>,
     next_incognito_download_id: i64,
     incognito_extension_storage: HashMap<(String, String), serde_json::Value>,
+    video_fullscreen_active: bool,
+    was_fullscreen_before_video: bool,
 }
 
 impl BrowserWindowState {
@@ -825,10 +950,45 @@ fn spawn_browser_window(
             incognito_download_telemetry: HashMap::new(),
             next_incognito_download_id: -1,
             incognito_extension_storage: HashMap::new(),
+            video_fullscreen_active: false,
+            was_fullscreen_before_video: false,
         },
     );
 
     Ok(window_id)
+}
+
+fn sync_window_layout(win: &mut BrowserWindowState) {
+    let logical = win
+        .window
+        .inner_size()
+        .to_logical::<f64>(win.window.scale_factor());
+    win.tab_manager.resize_all(
+        logical.width,
+        logical.height,
+        win.tab_manager.drawer_open(),
+        win.tab_manager.drawer_height(),
+    );
+    let _ = win.chrome_webview.set_bounds(win.tab_manager.chrome_rect());
+}
+
+fn exit_video_fullscreen_ui(win: &mut BrowserWindowState) {
+    if !win.video_fullscreen_active {
+        return;
+    }
+    win.video_fullscreen_active = false;
+    let _ = win.chrome_webview.set_visible(true);
+    if !win.was_fullscreen_before_video {
+        win.window.set_fullscreen(None);
+    }
+    win.was_fullscreen_before_video = false;
+    sync_window_layout(win);
+}
+
+fn sync_video_fullscreen_after_tab_change(win: &mut BrowserWindowState) {
+    if win.video_fullscreen_active && !win.tab_manager.html5_fullscreen_active() {
+        exit_video_fullscreen_ui(win);
+    }
 }
 
 fn emit_event(chrome_webview: &WebView, event: &IpcEvent) {
@@ -867,8 +1027,233 @@ fn emit_state_update(win: &BrowserWindowState, app_state: &AppState) {
         unlock_copy_default: app_state.unlock_copy_default,
         floating_video_button: app_state.floating_video_button,
         translate_target_lang: app_state.translate_target_lang.clone(),
+        active_ai_provider: app_state.active_ai_provider.clone(),
+        active_ai_model: app_state.active_ai_model.clone(),
     };
     emit_event(&win.chrome_webview, &IpcEvent::StateUpdate(payload));
+}
+
+fn resolve_active_ai_credentials(
+    app_state: &mut AppState,
+) -> Result<(AiProviderKind, String, String, String), String> {
+    let settings = app_state
+        .storage
+        .get_settings()
+        .map_err(|e| format!("Failed to load AI settings: {e}"))?;
+    let provider_id = settings.active_ai_provider;
+    app_state.active_ai_provider = provider_id.clone();
+
+    let provider_kind = AiProviderKind::from_str(&provider_id)
+        .map_err(|e| format!("Invalid AI provider '{provider_id}': {e}"))?;
+
+    let secret_opt = app_state
+        .storage
+        .get_ai_provider_secret(&provider_id)
+        .map_err(|e| format!("Failed to decrypt AI provider configuration: {e}"))?;
+
+    let Some(secret) = secret_opt else {
+        app_state.active_ai_model.clear();
+        return Err(format!(
+            "{} is not configured yet. Configure your API key and model in AI Settings.",
+            provider_kind.display_name()
+        ));
+    };
+
+    app_state.active_ai_model = secret.selected_model.clone();
+
+    let raw_url = if secret.base_url.trim().is_empty() {
+        provider_kind.default_base_url().to_string()
+    } else {
+        secret.base_url
+    };
+    let base_url = ai_core::validate_base_url(&raw_url).map_err(|e| e.to_string())?;
+    let model = secret.selected_model.trim().to_string();
+    if model.is_empty() {
+        return Err(format!(
+            "No model selected for {}. Choose or enter a model in AI Settings.",
+            provider_kind.display_name()
+        ));
+    }
+
+    let is_loopback = base_url.starts_with("http://localhost")
+        || base_url.starts_with("http://127.0.0.1")
+        || base_url.starts_with("http://[::1]");
+    if secret.api_key.trim().is_empty() && !is_loopback {
+        return Err(format!(
+            "No API key configured for {}. Add your BYOK API key in AI Settings.",
+            provider_kind.display_name()
+        ));
+    }
+
+    Ok((provider_kind, base_url, secret.api_key, model))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ai_turn(
+    window_id: WindowId,
+    win: &BrowserWindowState,
+    app_state: &mut AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+    conversation_id: Option<i64>,
+    prompt: String,
+    page_context: Option<ai_manager::PageContextPayload>,
+    force_new_conversation: bool,
+) {
+    let trimmed_prompt = prompt.trim().to_string();
+    if trimmed_prompt.is_empty() {
+        return;
+    }
+
+    let (provider_kind, base_url, api_key, model) = match resolve_active_ai_credentials(app_state) {
+        Ok(creds) => creds,
+        Err(error) => {
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::AiStreamError {
+                    conversation_id,
+                    error,
+                },
+            );
+            return;
+        }
+    };
+
+    let default_title = ai_manager::make_conversation_title(&trimmed_prompt);
+    let (conv_id, conversations, messages) = if win.is_incognito {
+        let cid = match conversation_id {
+            Some(id)
+                if !force_new_conversation
+                    && app_state.ai_manager.has_incognito_conversation(window_id, id) =>
+            {
+                if app_state
+                    .ai_manager
+                    .list_incognito_messages(window_id, id)
+                    .is_empty()
+                {
+                    app_state.ai_manager.update_incognito_conversation_title(
+                        window_id,
+                        id,
+                        &default_title,
+                    );
+                }
+                id
+            }
+            _ => {
+                app_state
+                    .ai_manager
+                    .create_incognito_conversation(
+                        window_id,
+                        &default_title,
+                        provider_kind.as_str(),
+                        &model,
+                    )
+                    .id
+            }
+        };
+        let _ = app_state.ai_manager.append_incognito_message(
+            window_id,
+            cid,
+            "user",
+            &trimmed_prompt,
+        );
+        let convs = app_state.ai_manager.list_incognito_conversations(window_id);
+        let msgs = app_state.ai_manager.list_incognito_messages(window_id, cid);
+        (cid, convs, msgs)
+    } else {
+        let existing_convs = match app_state.storage.list_ai_conversations() {
+            Ok(list) => list,
+            Err(err) => {
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::AiStreamError {
+                        conversation_id,
+                        error: format!("Failed to load AI conversations: {err}"),
+                    },
+                );
+                return;
+            }
+        };
+
+        let cid = match conversation_id {
+            Some(id)
+                if !force_new_conversation
+                    && id > 0
+                    && existing_convs.iter().any(|c| c.id == id) =>
+            {
+                if let Ok(existing_msgs) = app_state.storage.list_ai_messages(id)
+                    && existing_msgs.is_empty()
+                {
+                    let _ = app_state
+                        .storage
+                        .update_ai_conversation_title(id, &default_title);
+                }
+                id
+            }
+            _ => match app_state.storage.create_ai_conversation(
+                &default_title,
+                provider_kind.as_str(),
+                &model,
+            ) {
+                Ok(rec) => rec.id,
+                Err(err) => {
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::AiStreamError {
+                            conversation_id,
+                            error: format!("Failed to create AI conversation: {err}"),
+                        },
+                    );
+                    return;
+                }
+            },
+        };
+
+        if let Err(err) = app_state
+            .storage
+            .append_ai_message(cid, "user", &trimmed_prompt)
+        {
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::AiStreamError {
+                    conversation_id: Some(cid),
+                    error: format!("Failed to save user message: {err}"),
+                },
+            );
+            return;
+        }
+
+        let convs = app_state.storage.list_ai_conversations().unwrap_or_default();
+        let msgs = app_state.storage.list_ai_messages(cid).unwrap_or_default();
+        (cid, convs, msgs)
+    };
+
+    emit_event(
+        &win.chrome_webview,
+        &IpcEvent::AiConversationsUpdated {
+            active_id: Some(conv_id),
+            conversations,
+        },
+    );
+    emit_event(
+        &win.chrome_webview,
+        &IpcEvent::AiMessagesLoaded {
+            conversation_id: conv_id,
+            messages: messages.clone(),
+        },
+    );
+
+    let req = AiChatRequest {
+        provider: provider_kind,
+        base_url,
+        api_key,
+        model,
+        messages: ai_manager::records_to_ai_messages(&messages),
+        system_prompt: ai_manager::build_system_prompt(page_context.as_ref()),
+    };
+
+    app_state
+        .ai_manager
+        .spawn_ai_stream(window_id, conv_id, win.is_incognito, req, proxy.clone());
 }
 
 fn spawn_hls_enrichment(
@@ -1275,6 +1660,8 @@ fn handle_shortcut_action(
                         message: format!("Failed to open tab: {err}"),
                     },
                 );
+            } else {
+                sync_video_fullscreen_after_tab_change(win);
             }
             emit_state_update(win, app_state);
         }
@@ -1286,12 +1673,17 @@ fn handle_shortcut_action(
                         message: format!("Failed to close tab: {err}"),
                     },
                 );
+            } else {
+                sync_video_fullscreen_after_tab_change(win);
             }
             emit_state_update(win, app_state);
         }
         ShortcutActionId::ReopenClosedTab => {
             match win.tab_manager.reopen_closed_tab(&win.window) {
-                Ok(Some(_)) => emit_state_update(win, app_state),
+                Ok(Some(_)) => {
+                    sync_video_fullscreen_after_tab_change(win);
+                    emit_state_update(win, app_state);
+                }
                 Ok(None) => {}
                 Err(err) => emit_event(
                     &win.chrome_webview,
@@ -1303,56 +1695,67 @@ fn handle_shortcut_action(
         }
         ShortcutActionId::NextTab => {
             if win.tab_manager.switch_tab_relative(1) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::PrevTab => {
             if win.tab_manager.switch_tab_relative(-1) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab1 => {
             if win.tab_manager.select_tab_by_index(0) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab2 => {
             if win.tab_manager.select_tab_by_index(1) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab3 => {
             if win.tab_manager.select_tab_by_index(2) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab4 => {
             if win.tab_manager.select_tab_by_index(3) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab5 => {
             if win.tab_manager.select_tab_by_index(4) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab6 => {
             if win.tab_manager.select_tab_by_index(5) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab7 => {
             if win.tab_manager.select_tab_by_index(6) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectTab8 => {
             if win.tab_manager.select_tab_by_index(7) {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
         ShortcutActionId::SelectLastTab => {
             if win.tab_manager.select_last_tab() {
+                sync_video_fullscreen_after_tab_change(win);
                 emit_state_update(win, app_state);
             }
         }
@@ -1377,6 +1780,9 @@ fn handle_shortcut_action(
             emit_state_update(win, app_state);
         }
         ShortcutActionId::StopOrEscape => {
+            if win.video_fullscreen_active || win.tab_manager.html5_fullscreen_active() {
+                return;
+            }
             if win.tab_manager.find_bar_open() {
                 close_find_bar(win);
             } else {
@@ -1397,7 +1803,11 @@ fn handle_shortcut_action(
             );
         }
         ShortcutActionId::ToggleFullscreen => {
-            if win.window.fullscreen().is_some() {
+            if win.video_fullscreen_active {
+                win.tab_manager.exit_active_html5_fullscreen();
+                win.was_fullscreen_before_video = false;
+                exit_video_fullscreen_ui(win);
+            } else if win.window.fullscreen().is_some() {
                 win.window.set_fullscreen(None);
             } else {
                 win.window
@@ -1450,6 +1860,13 @@ fn handle_shortcut_action(
                 &IpcEvent::OpenPanel {
                     panel: "downloads".to_string(),
                 },
+            );
+        }
+        ShortcutActionId::ToggleAiPanel => {
+            let _ = win.chrome_webview.focus();
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::AiPanelOpened { prefill: None },
             );
         }
         ShortcutActionId::NewIncognitoWindow => {}
@@ -1692,7 +2109,135 @@ fn handle_ipc_command(
             );
             return;
         }
+        IpcCommand::AiGetProvidersState => {
+            match app_state.get_ai_providers_state() {
+                Ok((active_provider, providers)) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiProvidersState {
+                                active_provider,
+                                providers,
+                            },
+                        );
+                        emit_state_update(win, app_state);
+                    }
+                }
+                Err(message) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(&win.chrome_webview, &IpcEvent::ErrorToast { message });
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::AiSaveProviderConfig {
+            provider,
+            base_url,
+            api_key,
+            model,
+            set_active,
+        } => {
+            match app_state.save_ai_provider_config(
+                &provider,
+                &base_url,
+                api_key.as_deref(),
+                &model,
+                set_active,
+            ) {
+                Ok((active_provider, providers)) => {
+                    broadcast_event(
+                        windows,
+                        &IpcEvent::AiProvidersState {
+                            active_provider,
+                            providers,
+                        },
+                    );
+                    broadcast_state_updates(windows, app_state);
+                }
+                Err(message) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(&win.chrome_webview, &IpcEvent::ErrorToast { message });
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::AiClearProviderKey { provider } => {
+            match app_state.clear_ai_provider_key(&provider) {
+                Ok((active_provider, providers)) => {
+                    broadcast_event(
+                        windows,
+                        &IpcEvent::AiProvidersState {
+                            active_provider,
+                            providers,
+                        },
+                    );
+                    broadcast_state_updates(windows, app_state);
+                }
+                Err(message) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(&win.chrome_webview, &IpcEvent::ErrorToast { message });
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::AiSetActiveProvider { provider } => {
+            match app_state.set_active_ai_provider(&provider) {
+                Ok((active_provider, providers)) => {
+                    broadcast_event(
+                        windows,
+                        &IpcEvent::AiProvidersState {
+                            active_provider,
+                            providers,
+                        },
+                    );
+                    broadcast_state_updates(windows, app_state);
+                }
+                Err(message) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(&win.chrome_webview, &IpcEvent::ErrorToast { message });
+                    }
+                }
+            }
+            return;
+        }
+        IpcCommand::AiDiscoverModels {
+            provider,
+            base_url,
+            api_key,
+        } => {
+            match app_state.prepare_ai_model_discovery(&provider, &base_url, api_key.as_deref()) {
+                Ok((provider_kind, validated_url, effective_key)) => {
+                    app_state.ai_manager.spawn_discover_models(
+                        window_id,
+                        provider_kind,
+                        validated_url,
+                        effective_key,
+                        proxy.clone(),
+                    );
+                }
+                Err(err) => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiModelsDiscovered {
+                                provider: provider.trim().to_ascii_lowercase(),
+                                models: Vec::new(),
+                                error: Some(err),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
         _ => {}
+    }
+
+    if matches!(cmd, IpcCommand::Ready) {
+        app_state.sync_active_ai_state();
     }
 
     let Some(win) = windows.get_mut(&window_id) else {
@@ -1738,11 +2283,15 @@ fn handle_ipc_command(
                         message: format!("Failed to open tab: {err}"),
                     },
                 );
+            } else {
+                sync_video_fullscreen_after_tab_change(win);
             }
             emit_state_update(win, app_state);
         }
         IpcCommand::SwitchTab { tab_id } => {
-            win.tab_manager.switch_tab(tab_id);
+            if win.tab_manager.switch_tab(tab_id) {
+                sync_video_fullscreen_after_tab_change(win);
+            }
             emit_state_update(win, app_state);
             let (active_id, items) = win.tab_manager.active_tab_media();
             emit_event(
@@ -1761,6 +2310,8 @@ fn handle_ipc_command(
                         message: format!("Failed to close tab: {err}"),
                     },
                 );
+            } else {
+                sync_video_fullscreen_after_tab_change(win);
             }
             emit_state_update(win, app_state);
         }
@@ -2511,6 +3062,280 @@ fn handle_ipc_command(
                 }
             }
         }
+        IpcCommand::AiSendMessage {
+            conversation_id,
+            prompt,
+            include_page_context,
+        } => {
+            let trimmed = prompt.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            if include_page_context {
+                let request_id = ai_manager::generate_request_nonce();
+                match win.tab_manager.extract_active_page_context(&request_id) {
+                    Ok(Some(tab_id)) => {
+                        app_state.ai_manager.insert_pending_request(
+                            request_id,
+                            ai_manager::PendingAiRequest {
+                                window_id,
+                                tab_id,
+                                conversation_id,
+                                prompt: trimmed,
+                            },
+                        );
+                    }
+                    Ok(None) | Err(_) => {
+                        execute_ai_turn(
+                            window_id,
+                            win,
+                            app_state,
+                            proxy,
+                            conversation_id,
+                            trimmed,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            } else {
+                execute_ai_turn(
+                    window_id,
+                    win,
+                    app_state,
+                    proxy,
+                    conversation_id,
+                    trimmed,
+                    None,
+                    false,
+                );
+            }
+        }
+        IpcCommand::AiSearch { query } => {
+            let trimmed = query.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            emit_event(
+                &win.chrome_webview,
+                &IpcEvent::OpenPanel {
+                    panel: "ai".to_string(),
+                },
+            );
+            execute_ai_turn(
+                window_id, win, app_state, proxy, None, trimmed, None, true,
+            );
+        }
+        IpcCommand::AiStopStream => {
+            app_state.ai_manager.cancel_stream(window_id);
+            app_state.ai_manager.cancel_pending_for_window(window_id);
+        }
+        IpcCommand::AiListConversations => {
+            if win.is_incognito {
+                let conversations = app_state.ai_manager.list_incognito_conversations(window_id);
+                let active_id = conversations.first().map(|c| c.id);
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::AiConversationsUpdated {
+                        active_id,
+                        conversations,
+                    },
+                );
+                if let Some(cid) = active_id {
+                    let messages = app_state.ai_manager.list_incognito_messages(window_id, cid);
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::AiMessagesLoaded {
+                            conversation_id: cid,
+                            messages,
+                        },
+                    );
+                }
+            } else {
+                match app_state.storage.list_ai_conversations() {
+                    Ok(conversations) => {
+                        let active_id = conversations.first().map(|c| c.id);
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiConversationsUpdated {
+                                active_id,
+                                conversations,
+                            },
+                        );
+                        if let Some(cid) = active_id {
+                            let messages = app_state.storage.list_ai_messages(cid).unwrap_or_default();
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::AiMessagesLoaded {
+                                    conversation_id: cid,
+                                    messages,
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamError {
+                                conversation_id: None,
+                                error: format!("Failed to list AI conversations: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        IpcCommand::AiSelectConversation { id } => {
+            if win.is_incognito {
+                let messages = app_state.ai_manager.list_incognito_messages(window_id, id);
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::AiMessagesLoaded {
+                        conversation_id: id,
+                        messages,
+                    },
+                );
+            } else {
+                match app_state.storage.list_ai_messages(id) {
+                    Ok(messages) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiMessagesLoaded {
+                                conversation_id: id,
+                                messages,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamError {
+                                conversation_id: Some(id),
+                                error: format!("Failed to load conversation messages: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        IpcCommand::AiNewConversation => {
+            app_state.ai_manager.cancel_stream(window_id);
+            let provider = app_state.active_ai_provider.clone();
+            let model = app_state.active_ai_model.clone();
+            if win.is_incognito {
+                let created = app_state.ai_manager.create_incognito_conversation(
+                    window_id, "New Chat", &provider, &model,
+                );
+                let conversations = app_state.ai_manager.list_incognito_conversations(window_id);
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::AiConversationsUpdated {
+                        active_id: Some(created.id),
+                        conversations,
+                    },
+                );
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::AiMessagesLoaded {
+                        conversation_id: created.id,
+                        messages: Vec::new(),
+                    },
+                );
+            } else {
+                match app_state
+                    .storage
+                    .create_ai_conversation("New Chat", &provider, &model)
+                {
+                    Ok(created) => {
+                        let conversations =
+                            app_state.storage.list_ai_conversations().unwrap_or_default();
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiConversationsUpdated {
+                                active_id: Some(created.id),
+                                conversations,
+                            },
+                        );
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiMessagesLoaded {
+                                conversation_id: created.id,
+                                messages: Vec::new(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamError {
+                                conversation_id: None,
+                                error: format!("Failed to create conversation: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        IpcCommand::AiDeleteConversation { id } => {
+            app_state.ai_manager.cancel_stream(window_id);
+            if win.is_incognito {
+                app_state.ai_manager.delete_incognito_conversation(window_id, id);
+                let conversations = app_state.ai_manager.list_incognito_conversations(window_id);
+                let next_id = conversations.first().map(|c| c.id);
+                emit_event(
+                    &win.chrome_webview,
+                    &IpcEvent::AiConversationsUpdated {
+                        active_id: next_id,
+                        conversations,
+                    },
+                );
+                if let Some(cid) = next_id {
+                    let messages = app_state.ai_manager.list_incognito_messages(window_id, cid);
+                    emit_event(
+                        &win.chrome_webview,
+                        &IpcEvent::AiMessagesLoaded {
+                            conversation_id: cid,
+                            messages,
+                        },
+                    );
+                }
+            } else {
+                match app_state.storage.delete_ai_conversation(id) {
+                    Ok(_) => {
+                        let conversations =
+                            app_state.storage.list_ai_conversations().unwrap_or_default();
+                        let next_id = conversations.first().map(|c| c.id);
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiConversationsUpdated {
+                                active_id: next_id,
+                                conversations,
+                            },
+                        );
+                        if let Some(cid) = next_id {
+                            let messages =
+                                app_state.storage.list_ai_messages(cid).unwrap_or_default();
+                            emit_event(
+                                &win.chrome_webview,
+                                &IpcEvent::AiMessagesLoaded {
+                                    conversation_id: cid,
+                                    messages,
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamError {
+                                conversation_id: Some(id),
+                                error: format!("Failed to delete conversation: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
         IpcCommand::ToggleAdblock { .. }
         | IpcCommand::SetSearchEngine { .. }
         | IpcCommand::SetDownloadThreads { .. }
@@ -2522,7 +3347,12 @@ fn handle_ipc_command(
         | IpcCommand::ReopenClosedTab
         | IpcCommand::NewIncognitoWindow
         | IpcCommand::UpdateAdblockFilters
-        | IpcCommand::LoadCustomFiltersFile { .. } => {}
+        | IpcCommand::LoadCustomFiltersFile { .. }
+        | IpcCommand::AiGetProvidersState
+        | IpcCommand::AiSaveProviderConfig { .. }
+        | IpcCommand::AiClearProviderKey { .. }
+        | IpcCommand::AiSetActiveProvider { .. }
+        | IpcCommand::AiDiscoverModels { .. } => {}
     }
 }
 
@@ -2560,6 +3390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         for (_, torrent_id) in removed_win.incognito_torrent_ids {
                             let _ = app_state.torrent_manager.cancel(torrent_id);
                         }
+                        app_state.ai_manager.clear_window(window_id);
                     }
                     if windows.is_empty() {
                         *control_flow = ControlFlow::Exit;
@@ -2749,6 +3580,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     error,
                                 });
                             });
+                        }
+                    }
+                    ContentIpcMessage::PageContextExtracted {
+                        request_id,
+                        title,
+                        url,
+                        text,
+                    } => {
+                        if let Some(pending) =
+                            app_state
+                                .ai_manager
+                                .take_pending_request(&request_id, window_id, tab_id)
+                            && let Some(win) = windows.get(&window_id)
+                        {
+                            let ctx = ai_manager::PageContextPayload {
+                                title: ai_manager::truncate_page_context(&title, 300),
+                                url: ai_manager::truncate_page_context(&url, 1000),
+                                text: ai_manager::truncate_page_context(
+                                    &text,
+                                    ai_manager::MAX_PAGE_CONTEXT_CHARS,
+                                ),
+                            };
+                            execute_ai_turn(
+                                window_id,
+                                win,
+                                &mut app_state,
+                                &proxy,
+                                pending.conversation_id,
+                                pending.prompt,
+                                Some(ctx),
+                                false,
+                            );
                         }
                     }
                 },
@@ -3272,6 +4135,114 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                         }
+                    }
+                }
+                UserEvent::VideoFullscreenChanged {
+                    window_id,
+                    tab_id,
+                    is_fullscreen,
+                } => {
+                    if let Some(win) = windows.get_mut(&window_id) {
+                        if is_fullscreen {
+                            if tab_id == win.tab_manager.active_tab_id() {
+                                if !win.video_fullscreen_active {
+                                    win.was_fullscreen_before_video =
+                                        win.window.fullscreen().is_some();
+                                    win.video_fullscreen_active = true;
+                                }
+                                win.tab_manager.set_html5_fullscreen(tab_id, true);
+                                if win.window.fullscreen().is_none() {
+                                    win.window
+                                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                }
+                                let _ = win.chrome_webview.set_visible(false);
+                                sync_window_layout(win);
+                            }
+                        } else {
+                            win.tab_manager.set_html5_fullscreen(tab_id, false);
+                            if tab_id == win.tab_manager.active_tab_id()
+                                || !win.tab_manager.html5_fullscreen_active()
+                            {
+                                exit_video_fullscreen_ui(win);
+                            }
+                        }
+                    }
+                }
+                UserEvent::AiStreamChunk {
+                    window_id,
+                    conversation_id,
+                    delta,
+                } => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamChunk {
+                                conversation_id,
+                                delta,
+                            },
+                        );
+                    }
+                }
+                UserEvent::AiStreamDone {
+                    window_id,
+                    stream_id,
+                    conversation_id,
+                    full_text,
+                    is_incognito,
+                } => {
+                    app_state.ai_manager.finish_stream(window_id, stream_id);
+                    if let Some(win) = windows.get(&window_id) {
+                        let effective_incognito = is_incognito || win.is_incognito;
+                        if let Err(err) = app_state.ai_manager.record_assistant_reply(
+                            &app_state.storage,
+                            window_id,
+                            effective_incognito,
+                            conversation_id,
+                            &full_text,
+                        ) {
+                            eprintln!("Warning: failed to persist AI reply: {err}");
+                        }
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamDone {
+                                conversation_id,
+                                full_text,
+                            },
+                        );
+                    }
+                }
+                UserEvent::AiStreamError {
+                    window_id,
+                    stream_id,
+                    conversation_id,
+                    error,
+                } => {
+                    app_state.ai_manager.finish_stream(window_id, stream_id);
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiStreamError {
+                                conversation_id,
+                                error,
+                            },
+                        );
+                    }
+                }
+                UserEvent::AiModelsDiscovered {
+                    window_id,
+                    provider,
+                    models,
+                    error,
+                } => {
+                    if let Some(win) = windows.get(&window_id) {
+                        emit_event(
+                            &win.chrome_webview,
+                            &IpcEvent::AiModelsDiscovered {
+                                provider,
+                                models,
+                                error,
+                            },
+                        );
                     }
                 }
                 UserEvent::TorrentProgressTick => {
@@ -3834,5 +4805,192 @@ mod tests {
 
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_dir_all(ext_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn app_state_byok_config_dpapi_url_guards_key_preservation_and_discovery_prep() {
+        let db_path = temp_db_path("byok_security");
+        let secret_key = "sk-ant-api03-supersecret9876";
+
+        {
+            let storage = Storage::open(&db_path).expect("open db");
+            let engine = AdblockEngine::new();
+            let mut state = AppState::new(storage, &engine);
+
+            // Reject unsafe base URLs before touching SQLite.
+            for bad_url in [
+                "",
+                "file:///C:/Windows/System32/drivers/etc/hosts",
+                "javascript:alert(1)",
+                "http://api.openai.com/v1",
+                "http://192.168.1.50:8080/v1",
+                "https://user:pass@api.openai.com/v1",
+                "https://api.openai.com/v1?leak=1",
+                "https://api.openai.com/v1#frag",
+            ] {
+                assert!(
+                    state
+                        .save_ai_provider_config(
+                            "openai",
+                            bad_url,
+                            Some(secret_key),
+                            "gpt-4o",
+                            true,
+                        )
+                        .is_err(),
+                    "must reject unsafe base_url: {bad_url}"
+                );
+                assert!(
+                    state
+                        .prepare_ai_model_discovery("openai", bad_url, Some(secret_key))
+                        .is_err(),
+                    "discovery prep must reject unsafe base_url: {bad_url}"
+                );
+            }
+
+            // Allow https:// and loopback http://localhost:11434/v1.
+            let (active_after_loopback, providers_loopback) = state
+                .save_ai_provider_config(
+                    "agnes",
+                    "http://localhost:11434/v1/",
+                    None,
+                    "llama3.2",
+                    true,
+                )
+                .expect("loopback http localhost should be allowed");
+            assert_eq!(active_after_loopback, "agnes");
+            assert_eq!(state.active_ai_provider, "agnes");
+            assert_eq!(state.active_ai_model, "llama3.2");
+            let agnes_cfg = providers_loopback
+                .iter()
+                .find(|p| p.provider == "agnes")
+                .expect("agnes entry");
+            assert_eq!(agnes_cfg.base_url, "http://localhost:11434/v1");
+            assert!(!agnes_cfg.has_key);
+
+            // Save Claude key via DPAPI and verify masked-only UI DTO + StateUpdate never leak plaintext.
+            let (active_provider, providers) = state
+                .save_ai_provider_config(
+                    "claude",
+                    "https://api.anthropic.com/v1/",
+                    Some(secret_key),
+                    "claude-sonnet-4-20250514",
+                    true,
+                )
+                .expect("save claude config");
+            assert_eq!(active_provider, "claude");
+            assert_eq!(state.active_ai_provider, "claude");
+            assert_eq!(state.active_ai_model, "claude-sonnet-4-20250514");
+
+            let claude_cfg = providers
+                .iter()
+                .find(|p| p.provider == "claude")
+                .expect("claude entry");
+            assert!(claude_cfg.has_key);
+            assert_eq!(claude_cfg.masked_key, "sk-ant-••••9876");
+
+            let event_json = serde_json::to_string(&IpcEvent::AiProvidersState {
+                active_provider: active_provider.clone(),
+                providers: providers.clone(),
+            })
+            .expect("serialize AiProvidersState");
+            assert!(
+                !event_json.contains(secret_key),
+                "AiProvidersState JSON must NEVER contain raw API key"
+            );
+            assert!(event_json.contains("sk-ant-••••9876"));
+
+            // Saving updated model/URL with None or whitespace preserves existing DPAPI-encrypted key.
+            let (_, updated_providers) = state
+                .save_ai_provider_config(
+                    "claude",
+                    "https://custom-claude.example/v1",
+                    Some("   "),
+                    "claude-opus-4-20250514",
+                    false,
+                )
+                .expect("update claude without re-entering key");
+            let updated_claude = updated_providers
+                .iter()
+                .find(|p| p.provider == "claude")
+                .expect("claude entry");
+            assert!(updated_claude.has_key);
+            assert_eq!(updated_claude.masked_key, "sk-ant-••••9876");
+            assert_eq!(updated_claude.base_url, "https://custom-claude.example/v1");
+            assert_eq!(updated_claude.selected_model, "claude-opus-4-20250514");
+            assert_eq!(state.active_ai_model, "claude-opus-4-20250514");
+
+            // Discovery prep falls back to DPAPI-decrypted key when UI passes None.
+            let (kind, disc_url, disc_key) = state
+                .prepare_ai_model_discovery("claude", "https://custom-claude.example/v1/", None)
+                .expect("discovery prep with stored DPAPI key");
+            assert_eq!(kind, AiProviderKind::Claude);
+            assert_eq!(disc_url, "https://custom-claude.example/v1");
+            assert_eq!(disc_key, secret_key);
+
+            // Candidate key in UI overrides stored key for discovery without persisting.
+            let (_, _, cand_key) = state
+                .prepare_ai_model_discovery(
+                    "claude",
+                    "https://custom-claude.example/v1",
+                    Some("  sk-ant-candidate-0000  "),
+                )
+                .expect("discovery prep with candidate key");
+            assert_eq!(cand_key, "sk-ant-candidate-0000");
+
+            // Clear key wipes DPAPI key while preserving URL and model.
+            let (_, after_clear) = state
+                .clear_ai_provider_key("claude")
+                .expect("clear claude key");
+            let cleared_claude = after_clear
+                .iter()
+                .find(|p| p.provider == "claude")
+                .expect("claude entry");
+            assert!(!cleared_claude.has_key);
+            assert_eq!(cleared_claude.masked_key, "");
+            assert_eq!(cleared_claude.base_url, "https://custom-claude.example/v1");
+            assert_eq!(cleared_claude.selected_model, "claude-opus-4-20250514");
+
+            // Re-save key before reopen check, and switch active provider.
+            state
+                .save_ai_provider_config(
+                    "claude",
+                    "https://api.anthropic.com/v1",
+                    Some(secret_key),
+                    "claude-sonnet-4-20250514",
+                    false,
+                )
+                .expect("resave claude key");
+            state
+                .set_active_ai_provider("agnes")
+                .expect("switch active provider to agnes");
+            assert_eq!(state.active_ai_provider, "agnes");
+            assert_eq!(state.active_ai_model, "llama3.2");
+            state
+                .set_active_ai_provider("claude")
+                .expect("switch active provider back to claude");
+            assert_eq!(state.active_ai_provider, "claude");
+            assert_eq!(state.active_ai_model, "claude-sonnet-4-20250514");
+        }
+
+        // Reopen DB and verify AppState stays synced with SQLite + DPAPI.
+        let reopened = Storage::open(&db_path).expect("reopen db");
+        let engine = AdblockEngine::new();
+        let mut reloaded = AppState::new(reopened, &engine);
+        assert_eq!(reloaded.active_ai_provider, "claude");
+        assert_eq!(reloaded.active_ai_model, "claude-sonnet-4-20250514");
+        let (active_prov, providers) = reloaded
+            .get_ai_providers_state()
+            .expect("get_ai_providers_state");
+        assert_eq!(active_prov, "claude");
+        let claude = providers
+            .iter()
+            .find(|p| p.provider == "claude")
+            .expect("claude");
+        assert!(claude.has_key);
+        assert_eq!(claude.masked_key, "sk-ant-••••9876");
+
+        let _ = std::fs::remove_file(db_path);
     }
 }
